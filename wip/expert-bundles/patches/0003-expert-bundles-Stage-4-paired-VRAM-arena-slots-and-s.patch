@@ -1,0 +1,2344 @@
+From 680f1b1df9f3161f1c4a65c9e8c96fcc0dabed17 Mon Sep 17 00:00:00 2001
+From: Stew Forster <ci@rdna-boosts.invalid>
+Date: Fri, 1 Jan 2027 17:13:58 -0600
+Subject: [PATCH 3/5] expert-bundles Stage 4: paired VRAM arena slots and
+ shared residency
+
+Extend the Stage 2/3 bundle identity into VRAM: an arena-eligible sibling bundle now allocates one paired slot region of slots * bundle_stride, with each table's slice at slot_off inside every slot record (table_t.slot_bundled/slot_owner/slot_stride/slot_off, bundle_t.arena_paired). All in-cache slot addressing goes through table_slot_ptr/table_slot_stride; the consumer learns the same stride through moe_cache_get_table's new slot_stride output, written into the redirected tensor's nb[2]/nb[3] so routed kernels index paired slots without arithmetic changes. The routed MMB path accepts a strided expert dimension for the paired geometry (rows stay contiguous) and the prefill-L1 MMB kernel now takes the L1 arena stride separately from the staged table stride.
+
+Residency is shared across siblings: one canonical leader slot_expert/expert_slot map, mirrored to every sibling, one admission/eviction/LRU policy, paired fill of all sibling slices (with a contiguous bundle-pool record fast path and sequential bounce/source handling so a shared ring entry cannot tear), shared devremap/sub-mirror repair (the leader prep drives the shared policy/map), and paired arena->pool sink exchange for bundle pool records (one contiguous bundle_stride D2H, duplicate reclaim, skip already-pool-resident victims, no retire churn). The paired exchange is active when the bundle pool covers > 50% of the tensor and pool.slots + arena.slots > n_experts; deep-spill pools keep it inert. Per-table fallback remains for declined/fused/split tables, incremental-slot allocations and MOE_EXPERT_BUNDLE=0; GTT prefill-in-place declines paired tables.
+
+Stage 4 -lv 4 census adds paired bundle/slot/fill/eviction/sink counters and per-bundle vram_layout. Verified text hash 8bfdf91d3633 (plain and MTP-3, mirror/-lme 32/-lme 8 and BUNDLE=0), prefill KLD 0.000000/100.000%, host-pool 64/64, host-read 33/33, moe-residency-repro, shlib symbols, and recover the spill MTP delta (-lme 32 96.4 t/s vs Stage 3 92.7).
+---
+ ggml/src/ggml-cuda/mm.cu               |    9 +-
+ ggml/src/ggml-cuda/mmb.cu              |  169 ++--
+ ggml/src/ggml-cuda/moe-expert-cache.cu | 1169 +++++++++++++++++++++---
+ ggml/src/ggml-cuda/moe-expert-cache.h  |    3 +-
+ 4 files changed, 1163 insertions(+), 187 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
+index 6d8dded08922f759d7135f72e28b65b57ca75e1b..4ea3329805a39bd9a4416df1f8c48f4335f75a48 100644
+--- a/ggml/src/ggml-cuda/mm.cu
++++ b/ggml/src/ggml-cuda/mm.cu
+@@ -1472,7 +1472,9 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+         int64_t   nu = 0;
+         int64_t   nt = 0;
+         size_t    eb = 0;
+-        const bool served = moe_cache_get_table(dst, src0, ctx.device, &arena, &n_slots, &eb, &remap, &nu, &nt) &&
++        size_t    slot_stride = 0;
++        const bool served = moe_cache_get_table(dst, src0, ctx.device, &arena, &n_slots, &eb, &remap, &nu, &nt,
++                                                &slot_stride) &&
+                             (remap == nullptr || (nu == ids->ne[0] && nt == ids->ne[1]));
+         if (served) {
+             // Keep `ne[2]`/`nb` exactly as the full table so the dispatcher's kernel-family
+@@ -1480,10 +1482,15 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+             // bit-identical; only the base pointer moves to the arena, and the remapped ids stay
+             // below `slots`, so the kernel never reads an expert outside the arena.  Unused expert
+             // slots are never referenced by the ids and are only skipped over.
++            // expert-bundles Stage 4: `slot_stride` is the paired bundle slot record stride (== expert_bytes
++            // for per-table fallback); every routed kernel already derives its expert channel stride from
++            // nb[2], so writing it here is what makes a paired arena readable with no kernel change.
+             GGML_UNUSED(n_slots);
+             GGML_UNUSED(eb);
+             ggml_tensor src0c = *src0;
+             src0c.data = arena;
++            src0c.nb[2] = slot_stride;
++            src0c.nb[3] = (size_t) src0c.ne[2] * slot_stride;
+             // The arena is a raw cudaMalloc, not a ggml buffer; drop `buffer` so the mmvq
+             // compute-buffer padding clear (which would offset by `ggml_nbytes(src0)` = the FULL
+             // expert count) is skipped and cannot memset past the compact arena.
+diff --git a/ggml/src/ggml-cuda/mmb.cu b/ggml/src/ggml-cuda/mmb.cu
+index ae217e2b941c3e341af41f044e9862d351577f64..427ffe07249c723b0db5699947e911734f5c6eaf 100644
+--- a/ggml/src/ggml-cuda/mmb.cu
++++ b/ggml/src/ggml-cuda/mmb.cu
+@@ -7166,6 +7166,7 @@ __global__ void mmb_routed_exact_gemm_kernel(
+         float * __restrict__ D, uint16_t * __restrict__ Dh, const bool store_f32,
+         const int M, const int K, const int nrows_x,
+         const uint8_t  * __restrict__ W_arena = nullptr, const int32_t * __restrict__ prs = nullptr, const int prs_slots = 0,
++        const size_t arena_stride = 0,
+         const float act_scale = 0.0f, const float act_softcap = 0.0f, const int off_unit = 0,
+         const bool compact_x = false) {
+ #if defined(RDNA4) || defined(RDNA3)
+@@ -7240,8 +7241,9 @@ __global__ void mmb_routed_exact_gemm_kernel(
+                             : WTYPE == 11 ? (size_t)(K / 256) * 210u
+                                          : (size_t)(K / 32) * 17u;
+     const int slot = (prs != nullptr && W_arena != nullptr) ? prs[e] : -1;
++    const size_t arena_eb = arena_stride != 0 ? arena_stride : expert_bytes;
+     const uint8_t * W_e = (slot >= 0 && slot < prs_slots)
+-        ? (W_arena + (size_t) slot * expert_bytes)
++        ? (W_arena + (size_t) slot * arena_eb)
+         : (W + (size_t) e * expert_bytes);
+     const uint8_t * w_row_ptr = W_e + (size_t)row_m * w_row_bytes;
+     // WIP STEP 4b: with compact_x the activation rows are already expert-compact (r0 + r directly);
+@@ -7680,7 +7682,7 @@ __global__ void mmb_routed_exact_gemm_kernel(
+     GGML_UNUSED(W); GGML_UNUSED(expert_bytes); GGML_UNUSED(X); GGML_UNUSED(Sx);
+     GGML_UNUSED(ids_src); GGML_UNUSED(ids_dst); GGML_UNUSED(bounds); GGML_UNUSED(desc);
+     GGML_UNUSED(D); GGML_UNUSED(Dh); GGML_UNUSED(store_f32); GGML_UNUSED(M); GGML_UNUSED(K); GGML_UNUSED(nrows_x);
+-    GGML_UNUSED(W_arena); GGML_UNUSED(prs); GGML_UNUSED(prs_slots);
++    GGML_UNUSED(W_arena); GGML_UNUSED(prs); GGML_UNUSED(prs_slots); GGML_UNUSED(arena_stride);
+ #endif
+ }
+ 
+@@ -7694,7 +7696,9 @@ __global__ void mmb_routed_exact_glu_kernel(
+         float * __restrict__ D_glu, uint16_t * __restrict__ Dh, const bool store_f32,
+         const int M, const int K, const int nrows_x,
+         const uint8_t * __restrict__ Wg_arena = nullptr, const int32_t * __restrict__ prs_g = nullptr, const int prs_slots_g = 0,
+-        const uint8_t * __restrict__ Wu_arena = nullptr, const int32_t * __restrict__ prs_u = nullptr, const int prs_slots_u = 0) {
++        const size_t arena_stride_g = 0,
++        const uint8_t * __restrict__ Wu_arena = nullptr, const int32_t * __restrict__ prs_u = nullptr, const int prs_slots_u = 0,
++        const size_t arena_stride_u = 0) {
+ #if defined(RDNA4) || defined(RDNA3)
+     static_assert(BN == 128 || BN == 64 || BN == 32, "supported routed exact GLU tile widths");
+     static_assert(WTYPE <= 11, "supported routed exact GLU weight types");
+@@ -7762,11 +7766,13 @@ __global__ void mmb_routed_exact_glu_kernel(
+                                          : (size_t)(K / 256) * 136u;
+     const int sg = (prs_g != nullptr && Wg_arena != nullptr) ? prs_g[e] : -1;
+     const int su = (prs_u != nullptr && Wu_arena != nullptr) ? prs_u[e] : -1;
++    const size_t arena_eb_g = arena_stride_g != 0 ? arena_stride_g : expert_bytes;
++    const size_t arena_eb_u = arena_stride_u != 0 ? arena_stride_u : expert_bytes;
+     const uint8_t * Wg_e = (sg >= 0 && sg < prs_slots_g)
+-        ? (Wg_arena + (size_t) sg * expert_bytes)
++        ? (Wg_arena + (size_t) sg * arena_eb_g)
+         : (Wg + (size_t) e * expert_bytes);
+     const uint8_t * Wu_e = (su >= 0 && su < prs_slots_u)
+-        ? (Wu_arena + (size_t) su * expert_bytes)
++        ? (Wu_arena + (size_t) su * arena_eb_u)
+         : (Wu + (size_t) e * expert_bytes);
+     const uint8_t * w_row_ptr = (is_up ? Wu_e : Wg_e) + (size_t)row_m * w_row_bytes;
+     const int src_row = valid_x ? ids_src[r0 + r_t] : 0;
+@@ -8178,8 +8184,8 @@ __global__ void mmb_routed_exact_glu_kernel(
+     GGML_UNUSED(Wg); GGML_UNUSED(Wu); GGML_UNUSED(expert_bytes); GGML_UNUSED(X); GGML_UNUSED(Sx);
+     GGML_UNUSED(ids_src); GGML_UNUSED(ids_dst); GGML_UNUSED(bounds); GGML_UNUSED(desc);
+     GGML_UNUSED(D_glu); GGML_UNUSED(Dh); GGML_UNUSED(store_f32); GGML_UNUSED(M); GGML_UNUSED(K); GGML_UNUSED(nrows_x);
+-    GGML_UNUSED(Wg_arena); GGML_UNUSED(prs_g); GGML_UNUSED(prs_slots_g);
+-    GGML_UNUSED(Wu_arena); GGML_UNUSED(prs_u); GGML_UNUSED(prs_slots_u);
++    GGML_UNUSED(Wg_arena); GGML_UNUSED(prs_g); GGML_UNUSED(prs_slots_g); GGML_UNUSED(arena_stride_g);
++    GGML_UNUSED(Wu_arena); GGML_UNUSED(prs_u); GGML_UNUSED(prs_slots_u); GGML_UNUSED(arena_stride_u);
+ #endif
+ }
+ 
+@@ -8191,57 +8197,58 @@ static void mmb_routed_exact_gemm_launch(const ggml_tensor * w, cudaStream_t str
+         const uint8_t * W_arena = nullptr, const int32_t * prs = nullptr, const int prs_slots = 0,
+         const bool act = false, const float act_scale = 0.0f, const float act_softcap = 0.0f,
+         const uint32_t * desc96 = nullptr, const uint32_t * desc64 = nullptr, const uint32_t * desc32 = nullptr,
+-        const bool tail = false, const int nmid_max = 0, const bool compact_x = false) {
++        const bool tail = false, const int nmid_max = 0, const bool compact_x = false,
++        const size_t l1_stride = 0) {
+     dim3 gbig((M + 127) / 128, nbig_max), gsmall((M + 63) / 64, nsmall_max);
+     if (w->type == GGML_TYPE_IQ4_NL) {
+         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+             g_mmb_routed_exact_census[dev].iq4nl_gemm_big.fetch_add(1, std::memory_order_relaxed);
+             g_mmb_routed_exact_census[dev].iq4nl_gemm_small.fetch_add(1, std::memory_order_relaxed);
+         }
+-        mmb_routed_exact_gemm_kernel<128, 128, 0><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
+-        mmb_routed_exact_gemm_kernel< 64,  32, 0><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
++        mmb_routed_exact_gemm_kernel<128, 128, 0><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
++        mmb_routed_exact_gemm_kernel< 64,  32, 0><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
+     } else if (w->type == GGML_TYPE_IQ3_S) {
+         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+             g_mmb_routed_exact_census[dev].iq3s_gemm_big.fetch_add(1, std::memory_order_relaxed);
+             g_mmb_routed_exact_census[dev].iq3s_gemm_small.fetch_add(1, std::memory_order_relaxed);
+         }
+-        mmb_routed_exact_gemm_kernel<128, 128, 3><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
+-        mmb_routed_exact_gemm_kernel< 64,  32, 3><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
++        mmb_routed_exact_gemm_kernel<128, 128, 3><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
++        mmb_routed_exact_gemm_kernel< 64,  32, 3><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
+     } else if (w->type == GGML_TYPE_IQ3_XXS) {
+         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+             g_mmb_routed_exact_census[dev].iq3xxs_gemm_big.fetch_add(1, std::memory_order_relaxed);
+             g_mmb_routed_exact_census[dev].iq3xxs_gemm_small.fetch_add(1, std::memory_order_relaxed);
+         }
+-        mmb_routed_exact_gemm_kernel<128, 128, 4><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
+-        mmb_routed_exact_gemm_kernel< 64,  32, 4><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
++        mmb_routed_exact_gemm_kernel<128, 128, 4><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
++        mmb_routed_exact_gemm_kernel< 64,  32, 4><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
+     } else if (w->type == GGML_TYPE_Q2_0) {
+         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+             g_mmb_routed_exact_census[dev].q20_gemm_big.fetch_add(1, std::memory_order_relaxed);
+             g_mmb_routed_exact_census[dev].q20_gemm_small.fetch_add(1, std::memory_order_relaxed);
+         }
+-        mmb_routed_exact_gemm_kernel<128, 128, 5><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
+-        mmb_routed_exact_gemm_kernel< 64,  32, 5><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
++        mmb_routed_exact_gemm_kernel<128, 128, 5><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
++        mmb_routed_exact_gemm_kernel< 64,  32, 5><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
+     } else if (w->type == GGML_TYPE_IQ2_S) {
+         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+             g_mmb_routed_exact_census[dev].iq2s_gemm_big.fetch_add(1, std::memory_order_relaxed);
+             g_mmb_routed_exact_census[dev].iq2s_gemm_small.fetch_add(1, std::memory_order_relaxed);
+         }
+-        mmb_routed_exact_gemm_kernel<128, 128, 6><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
+-        mmb_routed_exact_gemm_kernel< 64,  32, 6><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
++        mmb_routed_exact_gemm_kernel<128, 128, 6><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
++        mmb_routed_exact_gemm_kernel< 64,  32, 6><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
+     } else if (w->type == GGML_TYPE_IQ2_XS) {
+         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+             g_mmb_routed_exact_census[dev].iq2xs_gemm_big.fetch_add(1, std::memory_order_relaxed);
+             g_mmb_routed_exact_census[dev].iq2xs_gemm_small.fetch_add(1, std::memory_order_relaxed);
+         }
+-        mmb_routed_exact_gemm_kernel<128, 128, 7><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
+-        mmb_routed_exact_gemm_kernel< 64,  32, 7><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
++        mmb_routed_exact_gemm_kernel<128, 128, 7><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
++        mmb_routed_exact_gemm_kernel< 64,  32, 7><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
+     } else if (w->type == GGML_TYPE_IQ2_XXS) {
+         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+             g_mmb_routed_exact_census[dev].iq2xxs_gemm_big.fetch_add(1, std::memory_order_relaxed);
+             g_mmb_routed_exact_census[dev].iq2xxs_gemm_small.fetch_add(1, std::memory_order_relaxed);
+         }
+-        mmb_routed_exact_gemm_kernel<128, 128, 8><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
+-        mmb_routed_exact_gemm_kernel< 64,  32, 8><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
++        mmb_routed_exact_gemm_kernel<128, 128, 8><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
++        mmb_routed_exact_gemm_kernel< 64,  32, 8><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
+     } else if (w->type == GGML_TYPE_MXFP4) {
+         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+             g_mmb_routed_exact_census[dev].mxfp4_gemm_big.fetch_add(1, std::memory_order_relaxed);
+@@ -8254,51 +8261,51 @@ static void mmb_routed_exact_gemm_launch(const ggml_tensor * w, cudaStream_t str
+             const uint32_t * const d64 = desc64 != nullptr ? desc64 : desc_small;
+             const uint32_t * const d32 = desc32 != nullptr ? desc32 : desc_small;
+             if (act) {
+-                mmb_routed_exact_gemm_kernel<128, 128, 2, true><<<gbig, 256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, act_scale, act_softcap, 32, compact_x);
+-                mmb_routed_exact_gemm_kernel<128,  96, 2, true><<<gmid, 256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, d96,     D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, act_scale, act_softcap, 32, compact_x);
+-                mmb_routed_exact_gemm_kernel<128,  64, 2, true><<<gmid, 256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, d64,     D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, act_scale, act_softcap, 32, compact_x);
+-                mmb_routed_exact_gemm_kernel<128,  32, 2, true><<<gmid, 256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, d32,     D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, act_scale, act_softcap, 32, compact_x);
++                mmb_routed_exact_gemm_kernel<128, 128, 2, true><<<gbig, 256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride, act_scale, act_softcap, 32, compact_x);
++                mmb_routed_exact_gemm_kernel<128,  96, 2, true><<<gmid, 256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, d96,     D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride, act_scale, act_softcap, 32, compact_x);
++                mmb_routed_exact_gemm_kernel<128,  64, 2, true><<<gmid, 256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, d64,     D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride, act_scale, act_softcap, 32, compact_x);
++                mmb_routed_exact_gemm_kernel<128,  32, 2, true><<<gmid, 256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, d32,     D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride, act_scale, act_softcap, 32, compact_x);
+             } else {
+-                mmb_routed_exact_gemm_kernel<128, 128, 2><<<gbig, 256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, 0.0f, 0.0f, 32, compact_x);
+-                mmb_routed_exact_gemm_kernel<128,  96, 2><<<gmid, 256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, d96,     D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, 0.0f, 0.0f, 32, compact_x);
+-                mmb_routed_exact_gemm_kernel<128,  64, 2><<<gmid, 256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, d64,     D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, 0.0f, 0.0f, 32, compact_x);
+-                mmb_routed_exact_gemm_kernel<128,  32, 2><<<gmid, 256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, d32,     D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, 0.0f, 0.0f, 32, compact_x);
++                mmb_routed_exact_gemm_kernel<128, 128, 2><<<gbig, 256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride, 0.0f, 0.0f, 32, compact_x);
++                mmb_routed_exact_gemm_kernel<128,  96, 2><<<gmid, 256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, d96,     D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride, 0.0f, 0.0f, 32, compact_x);
++                mmb_routed_exact_gemm_kernel<128,  64, 2><<<gmid, 256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, d64,     D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride, 0.0f, 0.0f, 32, compact_x);
++                mmb_routed_exact_gemm_kernel<128,  32, 2><<<gmid, 256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, d32,     D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride, 0.0f, 0.0f, 32, compact_x);
+             }
+         } else if (act) {
+-            mmb_routed_exact_gemm_kernel<128, 128, 2, true><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, act_scale, act_softcap, 0, compact_x);
+-            mmb_routed_exact_gemm_kernel< 64,  32, 2, true><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, act_scale, act_softcap, 0, compact_x);
++            mmb_routed_exact_gemm_kernel<128, 128, 2, true><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride, act_scale, act_softcap, 0, compact_x);
++            mmb_routed_exact_gemm_kernel< 64,  32, 2, true><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride, act_scale, act_softcap, 0, compact_x);
+         } else {
+-            mmb_routed_exact_gemm_kernel<128, 128, 2><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, 0.0f, 0.0f, 0, compact_x);
+-            mmb_routed_exact_gemm_kernel< 64,  32, 2><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, 0.0f, 0.0f, 0, compact_x);
++            mmb_routed_exact_gemm_kernel<128, 128, 2><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride, 0.0f, 0.0f, 0, compact_x);
++            mmb_routed_exact_gemm_kernel< 64,  32, 2><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride, 0.0f, 0.0f, 0, compact_x);
+         }
+     } else if (w->type == GGML_TYPE_Q4_K) {
+         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+             g_mmb_routed_exact_census[dev].q4k_gemm_big.fetch_add(1, std::memory_order_relaxed);
+             g_mmb_routed_exact_census[dev].q4k_gemm_small.fetch_add(1, std::memory_order_relaxed);
+         }
+-        mmb_routed_exact_gemm_kernel<128, 128, 9><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
+-        mmb_routed_exact_gemm_kernel< 64,  32, 9><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
++        mmb_routed_exact_gemm_kernel<128, 128, 9><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
++        mmb_routed_exact_gemm_kernel< 64,  32, 9><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
+     } else if (w->type == GGML_TYPE_Q5_K) {
+         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+             g_mmb_routed_exact_census[dev].q5k_gemm_big.fetch_add(1, std::memory_order_relaxed);
+             g_mmb_routed_exact_census[dev].q5k_gemm_small.fetch_add(1, std::memory_order_relaxed);
+         }
+-        mmb_routed_exact_gemm_kernel<128, 128, 10><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
+-        mmb_routed_exact_gemm_kernel< 64,  32, 10><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
++        mmb_routed_exact_gemm_kernel<128, 128, 10><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
++        mmb_routed_exact_gemm_kernel< 64,  32, 10><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
+     } else if (w->type == GGML_TYPE_Q6_K) {
+         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+             g_mmb_routed_exact_census[dev].q6k_gemm_big.fetch_add(1, std::memory_order_relaxed);
+             g_mmb_routed_exact_census[dev].q6k_gemm_small.fetch_add(1, std::memory_order_relaxed);
+         }
+-        mmb_routed_exact_gemm_kernel<128, 128, 11><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
+-        mmb_routed_exact_gemm_kernel< 64,  32, 11><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
++        mmb_routed_exact_gemm_kernel<128, 128, 11><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
++        mmb_routed_exact_gemm_kernel< 64,  32, 11><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
+     } else {
+         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+             g_mmb_routed_exact_census[dev].iq4xs_gemm_big.fetch_add(1, std::memory_order_relaxed);
+             g_mmb_routed_exact_census[dev].iq4xs_gemm_small.fetch_add(1, std::memory_order_relaxed);
+         }
+-        mmb_routed_exact_gemm_kernel<128, 128, 1><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
+-        mmb_routed_exact_gemm_kernel< 64,  32, 1><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
++        mmb_routed_exact_gemm_kernel<128, 128, 1><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
++        mmb_routed_exact_gemm_kernel< 64,  32, 1><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots, l1_stride);
+     }
+     CUDA_CHECK(cudaGetLastError());
+ }
+@@ -8309,85 +8316,86 @@ static void mmb_routed_exact_glu_launch(const ggml_tensor * gw, cudaStream_t str
+         const uint32_t * desc_big, const uint32_t * desc_small, float * D, uint16_t * Dh, const bool store_f32,
+         const int M, const int K, const int nrows_x, const int nbig_max, const int nsmall_max, const int dev,
+         const uint8_t * Wg_arena = nullptr, const int32_t * prs_g = nullptr, const int prs_slots_g = 0,
+-        const uint8_t * Wu_arena = nullptr, const int32_t * prs_u = nullptr, const int prs_slots_u = 0) {
++        const uint8_t * Wu_arena = nullptr, const int32_t * prs_u = nullptr, const int prs_slots_u = 0,
++        const size_t l1_stride_g = 0, const size_t l1_stride_u = 0) {
+     dim3 gbig((M + 63) / 64, nbig_max), gsmall((M + 63) / 64, nsmall_max);
+     if (gw->type == GGML_TYPE_IQ4_NL) {
+         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+             g_mmb_routed_exact_census[dev].iq4nl_glu_big.fetch_add(1, std::memory_order_relaxed);
+             g_mmb_routed_exact_census[dev].iq4nl_glu_small.fetch_add(1, std::memory_order_relaxed);
+         }
+-        mmb_routed_exact_glu_kernel<128, 0><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+-        mmb_routed_exact_glu_kernel< 32, 0><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
++        mmb_routed_exact_glu_kernel<128, 0><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
++        mmb_routed_exact_glu_kernel< 32, 0><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
+     } else if (gw->type == GGML_TYPE_IQ3_S) {
+         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+             g_mmb_routed_exact_census[dev].iq3s_glu_big.fetch_add(1, std::memory_order_relaxed);
+             g_mmb_routed_exact_census[dev].iq3s_glu_small.fetch_add(1, std::memory_order_relaxed);
+         }
+-        mmb_routed_exact_glu_kernel<128, 3><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+-        mmb_routed_exact_glu_kernel< 32, 3><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
++        mmb_routed_exact_glu_kernel<128, 3><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
++        mmb_routed_exact_glu_kernel< 32, 3><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
+     } else if (gw->type == GGML_TYPE_IQ3_XXS) {
+         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+             g_mmb_routed_exact_census[dev].iq3xxs_glu_big.fetch_add(1, std::memory_order_relaxed);
+             g_mmb_routed_exact_census[dev].iq3xxs_glu_small.fetch_add(1, std::memory_order_relaxed);
+         }
+-        mmb_routed_exact_glu_kernel<128, 4><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+-        mmb_routed_exact_glu_kernel< 32, 4><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
++        mmb_routed_exact_glu_kernel<128, 4><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
++        mmb_routed_exact_glu_kernel< 32, 4><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
+     } else if (gw->type == GGML_TYPE_Q2_0) {
+         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+             g_mmb_routed_exact_census[dev].q20_glu_big.fetch_add(1, std::memory_order_relaxed);
+             g_mmb_routed_exact_census[dev].q20_glu_small.fetch_add(1, std::memory_order_relaxed);
+         }
+-        mmb_routed_exact_glu_kernel<128, 5><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+-        mmb_routed_exact_glu_kernel< 32, 5><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
++        mmb_routed_exact_glu_kernel<128, 5><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
++        mmb_routed_exact_glu_kernel< 32, 5><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
+     } else if (gw->type == GGML_TYPE_IQ2_S) {
+         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+             g_mmb_routed_exact_census[dev].iq2s_glu_big.fetch_add(1, std::memory_order_relaxed);
+             g_mmb_routed_exact_census[dev].iq2s_glu_small.fetch_add(1, std::memory_order_relaxed);
+         }
+-        mmb_routed_exact_glu_kernel<128, 6><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+-        mmb_routed_exact_glu_kernel< 32, 6><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
++        mmb_routed_exact_glu_kernel<128, 6><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
++        mmb_routed_exact_glu_kernel< 32, 6><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
+     } else if (gw->type == GGML_TYPE_IQ2_XS) {
+         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+             g_mmb_routed_exact_census[dev].iq2xs_glu_big.fetch_add(1, std::memory_order_relaxed);
+             g_mmb_routed_exact_census[dev].iq2xs_glu_small.fetch_add(1, std::memory_order_relaxed);
+         }
+-        mmb_routed_exact_glu_kernel<128, 7><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+-        mmb_routed_exact_glu_kernel< 32, 7><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
++        mmb_routed_exact_glu_kernel<128, 7><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
++        mmb_routed_exact_glu_kernel< 32, 7><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
+     } else if (gw->type == GGML_TYPE_IQ2_XXS) {
+         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+             g_mmb_routed_exact_census[dev].iq2xxs_glu_big.fetch_add(1, std::memory_order_relaxed);
+             g_mmb_routed_exact_census[dev].iq2xxs_glu_small.fetch_add(1, std::memory_order_relaxed);
+         }
+-        mmb_routed_exact_glu_kernel<128, 8><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+-        mmb_routed_exact_glu_kernel< 32, 8><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
++        mmb_routed_exact_glu_kernel<128, 8><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
++        mmb_routed_exact_glu_kernel< 32, 8><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
+     } else if (gw->type == GGML_TYPE_Q4_K) {
+         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+             g_mmb_routed_exact_census[dev].q4k_glu_big.fetch_add(1, std::memory_order_relaxed);
+             g_mmb_routed_exact_census[dev].q4k_glu_small.fetch_add(1, std::memory_order_relaxed);
+         }
+-        mmb_routed_exact_glu_kernel<128, 9><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+-        mmb_routed_exact_glu_kernel< 32, 9><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
++        mmb_routed_exact_glu_kernel<128, 9><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
++        mmb_routed_exact_glu_kernel< 32, 9><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
+     } else if (gw->type == GGML_TYPE_Q5_K) {
+         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+             g_mmb_routed_exact_census[dev].q5k_glu_big.fetch_add(1, std::memory_order_relaxed);
+             g_mmb_routed_exact_census[dev].q5k_glu_small.fetch_add(1, std::memory_order_relaxed);
+         }
+-        mmb_routed_exact_glu_kernel<128, 10><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+-        mmb_routed_exact_glu_kernel< 32, 10><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
++        mmb_routed_exact_glu_kernel<128, 10><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
++        mmb_routed_exact_glu_kernel< 32, 10><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
+     } else if (gw->type == GGML_TYPE_Q6_K) {
+         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+             g_mmb_routed_exact_census[dev].q6k_glu_big.fetch_add(1, std::memory_order_relaxed);
+             g_mmb_routed_exact_census[dev].q6k_glu_small.fetch_add(1, std::memory_order_relaxed);
+         }
+-        mmb_routed_exact_glu_kernel<128, 11><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+-        mmb_routed_exact_glu_kernel< 32, 11><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
++        mmb_routed_exact_glu_kernel<128, 11><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
++        mmb_routed_exact_glu_kernel< 32, 11><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
+     } else {
+         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+             g_mmb_routed_exact_census[dev].iq4xs_glu_big.fetch_add(1, std::memory_order_relaxed);
+             g_mmb_routed_exact_census[dev].iq4xs_glu_small.fetch_add(1, std::memory_order_relaxed);
+         }
+-        mmb_routed_exact_glu_kernel<128, 1><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+-        mmb_routed_exact_glu_kernel< 32, 1><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
++        mmb_routed_exact_glu_kernel<128, 1><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
++        mmb_routed_exact_glu_kernel< 32, 1><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, l1_stride_g, Wu_arena, prs_u, prs_slots_u, l1_stride_u);
+     }
+     CUDA_CHECK(cudaGetLastError());
+ }
+@@ -9465,7 +9473,18 @@ bool ggml_cuda_mmb_supported_mmid(const ggml_tensor * src0, const ggml_tensor *
+     if (src0->type == GGML_TYPE_IQ4_XS && ((size_t) src0->nb[2] & 7u) != 0u) return false;
+     if (sk16 && ((size_t) src0->nb[2] & 15u) != 0u) return false;
+     if ((sk2 || sbyte) && ((size_t) src0->nb[2] & 1u) != 0u) return false;
+-    if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) return false;
++    // expert-bundles Stage 4: a paired VRAM arena redirects the expert table to a slice of a
++    // `bundle_stride` slot record, so nb[2] is the slot stride (> expert_bytes) and the tensor is NOT
++    // ggml-contiguous in dim 2 while every expert's rows stay contiguous.  The routed MMB kernel already
++    // indexes `W + e * expert_bytes` with `expert_bytes = src0->nb[2]`, so accept that exact geometry here
++    // (matching what the graph-optimize pre-check saw on the un-redirected contiguous table).
++    const bool src0_strided_experts =
++        src0->nb[0] == ggml_type_size(src0->type) &&
++        src0->nb[1] == (size_t) (src0->ne[0] / ggml_blck_size(src0->type)) * ggml_type_size(src0->type) &&
++        (size_t) src0->nb[2] >= (size_t) src0->nb[1] * (size_t) src0->ne[1] &&
++        (src0->ne[3] == 1 || (size_t) src0->nb[3] == (size_t) src0->nb[2] * (size_t) src0->ne[2]);
++    if (!(ggml_is_contiguous(src0) || src0_strided_experts) ||
++        !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) return false;
+     const int64_t K = src0->ne[0], M = src0->ne[1], E = src0->ne[2];
+     if (src0->ne[3] != 1 || K % 64 != 0 || E < 1 || E > 1024) return false;
+     if ((src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K || src0->type == GGML_TYPE_Q3_K || src0->type == GGML_TYPE_IQ4_XS || src0->type == GGML_TYPE_IQ3_S || src0->type == GGML_TYPE_IQ3_XXS || src0->type == GGML_TYPE_IQ2_S || src0->type == GGML_TYPE_IQ2_XS || src0->type == GGML_TYPE_IQ2_XXS) && K % 256 != 0) return false;
+@@ -10110,13 +10129,14 @@ void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor
+     const bool store_f32 = Dh == nullptr;
+     if (Dh) { static unsigned hits = 0; if (mmb_dbg() && hits++ < 2) fprintf(stderr, "MMB_DOWN16 routed down BF16 in place: M=%d K=%d rows=%d\n", M, K, n_rows); }
+ #if defined(GGML_USE_HIP)
+-    if (l1_prs != nullptr && !moe_cache_get_prefill_l1(src0, dev, &l1_arena, &l1_prs, &l1_slots, nullptr, /*count_hit=*/false)) {
+-        l1_arena = nullptr; l1_prs = nullptr; l1_slots = 0;
++    size_t l1_stride = 0;
++    if (l1_prs != nullptr && !moe_cache_get_prefill_l1(src0, dev, &l1_arena, &l1_prs, &l1_slots, &l1_stride, /*count_hit=*/false)) {
++        l1_arena = nullptr; l1_prs = nullptr; l1_slots = 0; l1_stride = 0;
+     }
+     mmb_routed_exact_gemm_launch(src0, stream, W, eb, act_x, act_sx, ids_src1.get(), ids_dst.get(), bounds.get(),
+         desc_big.get(), desc_small.get(), D, Dh, store_f32, M, K, n_rows_x, nbig_max, nsmall_max, dev,
+         (const uint8_t *) l1_arena, l1_prs, l1_slots, nmx_act, act_scale, act_softcap,
+-        desc96.get(), desc64.get(), desc_small.get(), tail_tiles, nmid_max, compact_x);
++        desc96.get(), desc64.get(), desc_small.get(), tail_tiles, nmid_max, compact_x, l1_stride);
+     CUDA_CHECK(cudaGetLastError());
+ #endif
+ }
+@@ -10221,16 +10241,17 @@ void ggml_cuda_mul_mat_id_mmb_glu(ggml_backend_cuda_context & ctx, const ggml_te
+     static unsigned hits = 0; if (mmb_dbg() && hits++ < 2) fprintf(stderr, "MMB_GLU fused gate/up+swiglu: M=%d K=%d rows=%d store_f32=%d\n", M, K, n_rows, (int) store_f32);
+     const uint8_t * Wg = (const uint8_t *) gw->data, * Wu = (const uint8_t *) uw->data; float * D = (float *) glu->data; const size_t eb = (size_t) gw->nb[2];
+ #if defined(GGML_USE_HIP)
+-    if (l1_prs_g != nullptr && !moe_cache_get_prefill_l1(gw, dev, &l1_arena_g, &l1_prs_g, &l1_slots_g, nullptr, /*count_hit=*/false)) {
+-        l1_arena_g = nullptr; l1_prs_g = nullptr; l1_slots_g = 0;
++    size_t l1_stride_g = 0, l1_stride_u = 0;
++    if (l1_prs_g != nullptr && !moe_cache_get_prefill_l1(gw, dev, &l1_arena_g, &l1_prs_g, &l1_slots_g, &l1_stride_g, /*count_hit=*/false)) {
++        l1_arena_g = nullptr; l1_prs_g = nullptr; l1_slots_g = 0; l1_stride_g = 0;
+     }
+-    if (l1_prs_u != nullptr && !moe_cache_get_prefill_l1(uw, dev, &l1_arena_u, &l1_prs_u, &l1_slots_u, nullptr, /*count_hit=*/false)) {
+-        l1_arena_u = nullptr; l1_prs_u = nullptr; l1_slots_u = 0;
++    if (l1_prs_u != nullptr && !moe_cache_get_prefill_l1(uw, dev, &l1_arena_u, &l1_prs_u, &l1_slots_u, &l1_stride_u, /*count_hit=*/false)) {
++        l1_arena_u = nullptr; l1_prs_u = nullptr; l1_slots_u = 0; l1_stride_u = 0;
+     }
+     mmb_routed_exact_glu_launch(gw, stream, Wg, Wu, eb, act_x, act_sx, ids_src1.get(), ids_dst.get(), bounds.get(),
+         desc_big.get(), desc_small.get(), D, Dh, store_f32, M, K, n_rows_x, nbig_max, nsmall_max, dev,
+         (const uint8_t *) l1_arena_g, l1_prs_g, l1_slots_g,
+-        (const uint8_t *) l1_arena_u, l1_prs_u, l1_slots_u);
++        (const uint8_t *) l1_arena_u, l1_prs_u, l1_slots_u, l1_stride_g, l1_stride_u);
+     CUDA_CHECK(cudaGetLastError());
+ #endif
+ }
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index d69b4940a83ec7d56df566c66ab978ec85a93be1..cb8d91128153b3029017fc75e7a1a9fd04d0fba2 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -517,6 +517,15 @@ struct table_t {
+     // are zero when the table is unbundled or its host tier is the per-table fallback.
+     size_t      bundle_off    = 0;
+     size_t      bundle_stride = 0;
++    // expert-bundles Stage 4: paired VRAM arena slot geometry.  When `slot_bundled` is true the sibling
++    // tables share ONE arena allocation of `slots * bundle_stride`; each table's slice of slot `s` is at
++    // `arena + slot_off + s * slot_stride`.  `slot_owner` names the table that owns the shared allocation
++    // (and the shared arena baselines for accounting/free).  Unbundled / declined / fused / split tables
++    // keep the historical per-table stride (`slot_bundled == false`, helpers fall back to expert_bytes/0).
++    bool        slot_bundled  = false;
++    bool        slot_owner    = false;
++    size_t      slot_stride   = 0;
++    size_t      slot_off      = 0;
+ };
+ 
+ // expert-bundles Stage 2/3: a logical routed-expert bundle joined from sibling tables of one layer/device
+@@ -534,6 +543,7 @@ struct bundle_t {
+     std::vector<std::string> roles;
+     size_t      host_stride  = 0;          // bundle_bytes: aligned sum of sibling slice bytes
+     bool        pool_eligible = false;     // all siblings are unsplit pageable host tables -> shared pool record
++    bool        arena_paired  = false;     // all siblings share one paired VRAM slot region (Stage 4)
+     const void * pool_key     = nullptr;   // stable map key for the shared host_pool_t
+ };
+ 
+@@ -551,6 +561,57 @@ std::mutex                          g_mutex;
+ std::vector<table_t>                g_tables;
+ std::vector<bundle_t>               g_bundles;
+ std::vector<bundle_decline_t>       g_bundle_declined;
++
++// expert-bundles Stage 4: paired VRAM arena slot geometry helpers.  A bundle whose sibling tables are
++// unsplit/unfused/same-geometry shares one arena region of `slots * bundle_stride`; each table addresses
++// its slice at `arena + slot_off + slot * slot_stride`.  Every consumer inside this file goes through
++// these helpers; the kernel-side consumer learns the same stride through `moe_cache_get_table`'s
++// `slot_stride` (written into the redirected tensor's nb[2], which every routed kernel already uses as
++// its expert channel stride).  Unbundled / declined tables return the historical geometry unchanged.
++static inline bool table_slot_paired(const table_t & t) {
++    return t.slot_bundled && t.bundle_id >= 0 && (size_t) t.bundle_id < g_bundles.size() &&
++           g_bundles[(size_t) t.bundle_id].arena_paired;
++}
++static inline size_t table_slot_stride(const table_t & t) {
++    return table_slot_paired(t) && t.slot_stride > 0 ? t.slot_stride : t.expert_bytes;
++}
++static inline size_t table_slot_off(const table_t & t) {
++    return table_slot_paired(t) ? t.slot_off : 0;
++}
++static inline char * table_slot_base(table_t & t) {
++    if (t.arena == nullptr) {
++        return nullptr;
++    }
++    return (char *) t.arena + table_slot_off(t);
++}
++static inline const char * table_slot_base(const table_t & t) {
++    if (t.arena == nullptr) {
++        return nullptr;
++    }
++    return (const char *) t.arena + table_slot_off(t);
++}
++static inline char * table_slot_ptr(table_t & t, int slot) {
++    if (t.arena == nullptr) {
++        return nullptr;
++    }
++    return (char *) t.arena + table_slot_off(t) + (size_t) slot * table_slot_stride(t);
++}
++static inline const char * table_slot_ptr(const table_t & t, int slot) {
++    if (t.arena == nullptr) {
++        return nullptr;
++    }
++    return (const char *) t.arena + table_slot_off(t) + (size_t) slot * table_slot_stride(t);
++}
++static inline int table_bundle_leader_id(const table_t & t) {
++    if (!table_slot_paired(t)) {
++        return -1;
++    }
++    return g_bundles[(size_t) t.bundle_id].tables.empty() ? -1 : g_bundles[(size_t) t.bundle_id].tables[0];
++}
++static inline table_t * table_bundle_leader(table_t & t) {
++    const int lid = table_bundle_leader_id(t);
++    return lid >= 0 ? &g_tables[(size_t) lid] : &t;
++}
+ // Stable registration key: (host master weight, device).  It must not be the tensor the op reads
+ // (`weight_cpy`): the graph allocator reuses those pointers across layers, so the consumer alias map
+ // below is re-pointed on every hook call while registration stays fixed.
+@@ -1003,6 +1064,13 @@ static uint64_t g_bundle_host_map_slices      = 0;   // slice memcpys served fro
+ static uint64_t g_bundle_host_span_requests   = 0;   // coalesced span requests made for a bundled table
+ static uint64_t g_bundle_host_span_slices     = 0;   // underlying slice spans those requests represent
+ static uint64_t g_bundle_host_span_bytes      = 0;
++// expert-bundles Stage 4 census: paired VRAM arena slots and shared residency/sink exchange.
++static uint64_t g_bundle_vram_pairs           = 0;   // bundles with an active paired arena slot region
++static uint64_t g_bundle_vram_slots           = 0;   // paired slot records allocated across them
++static uint64_t g_bundle_vram_fills           = 0;   // logical paired fills (all sibling slices)
++static uint64_t g_bundle_vram_evictions       = 0;   // shared evictions of a paired slot
++static uint64_t g_bundle_vram_sink_demotes    = 0;   // paired arena->pool demotes (one record D2H)
++static uint64_t g_bundle_vram_sink_bytes      = 0;
+ bool    g_sizing_applied    = false;
+ bool    g_sizing_identity_mode = false;
+ int     g_sizing_min_s      = 0;
+@@ -1415,7 +1483,9 @@ struct prefill_l1_entry_t {
+     int       device       = -1;
+     void *    dst          = nullptr;
+     size_t    bytes        = 0;
+-    void *    arena        = nullptr;
++    void *    arena        = nullptr;   // slice base handed to kernels/consumers
++    void *    arena_base   = nullptr;   // shared allocation base (matching key for invalidation/free)
++    size_t    slot_stride  = 0;         // paired bundle slot stride (== expert_bytes for fallback)
+     int32_t * prs_dev      = nullptr;
+     int       slots        = 0;
+     int       n_experts    = 0;
+@@ -2956,6 +3026,10 @@ static void rebuild_bundles_locked() {
+         t.bundle_id     = -1;
+         t.bundle_off    = 0;
+         t.bundle_stride = 0;
++        t.slot_bundled  = false;
++        t.slot_owner    = false;
++        t.slot_stride   = 0;
++        t.slot_off      = 0;
+     }
+     g_bundles.clear();
+     g_bundle_declined.clear();
+@@ -3062,11 +3136,33 @@ static void rebuild_bundles_locked() {
+                     g_tables[(size_t) id].bundle_stride = off;
+                 }
+                 b.pool_eligible = pool_ok;
++                // expert-bundles Stage 4: a paired VRAM slot region needs every sibling unsplit/unfused
++                // (the registry already ensured that) AND not already carrying a per-table arena from an
++                // earlier incremental allocation (the explicit-slot-hint / selftest path); in that case the
++                // whole bundle falls back to per-table arenas exactly as before.
++                bool arena_ok = g_bundle && ordered.size() >= 2;
++                for (int id : ordered) {
++                    const table_t & tb = g_tables[(size_t) id];
++                    if (tb.allocated || tb.arena != nullptr || tb.n_slices != 0 || tb.split_axis >= 0 ||
++                        tb.host_pitch != 0 || tb.src_off != 0 || tb.host_bytes != tb.expert_bytes ||
++                        tb.expert_bytes == 0 || tb.need_full) {
++                        arena_ok = false;
++                        break;
++                    }
++                }
++                b.arena_paired = arena_ok;
+                 b.pool_key      = pool_ok ? g_tables[(size_t) ordered[0]].host : nullptr;
+                 const int bid = (int) g_bundles.size();
+                 g_bundles.push_back(std::move(b));
+-                for (int id : ordered) {
+-                    g_tables[(size_t) id].bundle_id = bid;
++                for (size_t oi = 0; oi < ordered.size(); oi++) {
++                    table_t & tb = g_tables[(size_t) ordered[oi]];
++                    tb.bundle_id = bid;
++                    if (b.arena_paired) {
++                        tb.slot_bundled = true;
++                        tb.slot_owner   = (oi == 0);
++                        tb.slot_stride  = b.host_stride;
++                        tb.slot_off     = tb.bundle_off;
++                    }
+                 }
+                 continue;
+             }
+@@ -3126,6 +3222,133 @@ static void decay_call_locked(table_t & t, int64_t step) {
+     t.last_ddecay = t.dclock - (t.dclock % g_period);
+ }
+ 
++// expert-bundles Stage 4: shared logical residency map across a paired bundle.  Every sibling carries
++// an identical copy of the bundle's slot_expert/expert_slot (plus slot_prov/slot_land and the LFRU
++// counters), because the many read-only consumers (devremap map builders, PRS/L1 snapshots, census,
++// prefill staging, pool rerank) address `t.expert_slot` / `t.slot_expert` directly.  All MUTATIONS go
++// through these helpers on the bundle's canonical leader table so no sibling can drift.
++static void bundle_mirror_policy_entry(table_t & p, int32_t e) {
++    if (!table_slot_paired(p) || e < 0) {
++        return;
++    }
++    const bundle_t & b = g_bundles[(size_t) p.bundle_id];
++    for (int id : b.tables) {
++        if (id == table_bundle_leader_id(p)) {
++            continue;
++        }
++        table_t & u = g_tables[(size_t) id];
++        if (e < (int32_t) p.count.size() && (int) u.count.size() == (int) p.count.size()) {
++            u.count[(size_t) e] = p.count[(size_t) e];
++        }
++        if (e < (int32_t) p.ghost.size() && (int) u.ghost.size() == (int) p.ghost.size()) {
++            u.ghost[(size_t) e] = p.ghost[(size_t) e];
++        }
++        if (e < (int32_t) p.last.size() && (int) u.last.size() == (int) p.last.size()) {
++            u.last[(size_t) e] = p.last[(size_t) e];
++        }
++    }
++}
++
++static void bundle_mirror_decay(table_t & p) {
++    if (!table_slot_paired(p)) {
++        return;
++    }
++    const bundle_t & b = g_bundles[(size_t) p.bundle_id];
++    for (int id : b.tables) {
++        if (id == table_bundle_leader_id(p)) {
++            continue;
++        }
++        table_t & u = g_tables[(size_t) id];
++        u.clock       = p.clock;
++        u.last_decay  = p.last_decay;
++        u.dclock      = p.dclock;
++        u.last_ddecay = p.last_ddecay;
++        if (u.count.size() == p.count.size()) { u.count = p.count; }
++        if (u.ghost.size() == p.ghost.size()) { u.ghost = p.ghost; }
++        if (u.last.size()  == p.last.size())  { u.last  = p.last;  }
++    }
++}
++
++static void bundle_mirror_slot_assign(table_t & p, int slot, int32_t expert) {
++    if (!table_slot_paired(p)) {
++        return;
++    }
++    const bundle_t & b = g_bundles[(size_t) p.bundle_id];
++    for (int id : b.tables) {
++        table_t & u = g_tables[(size_t) id];
++        if (slot < 0 || slot >= (int) u.slot_expert.size()) {
++            continue;
++        }
++        if (u.slot_expert[(size_t) slot] >= 0) {
++            const int32_t old = u.slot_expert[(size_t) slot];
++            const auto oit = u.expert_slot.find(old);
++            if (oit != u.expert_slot.end() && oit->second == slot) {
++                u.expert_slot.erase(oit);
++            }
++        }
++        const auto pre = u.expert_slot.find(expert);
++        if (pre != u.expert_slot.end() && pre->second != slot) {
++            u.expert_slot.erase(pre);
++        }
++        u.slot_expert[(size_t) slot] = expert;
++        u.expert_slot[expert]        = slot;
++        if (slot < (int) u.slot_prov.size()) {
++            u.slot_prov[(size_t) slot] = 0;
++        }
++        if (slot < (int) u.slot_land.size()) {
++            u.slot_land[(size_t) slot] = 0;
++        }
++        u.slot_dirty = true;
++    }
++}
++
++static void bundle_mirror_slot_clear(table_t & p, int slot, int32_t victim) {
++    if (!table_slot_paired(p)) {
++        return;
++    }
++    const bundle_t & b = g_bundles[(size_t) p.bundle_id];
++    for (int id : b.tables) {
++        table_t & u = g_tables[(size_t) id];
++        if (victim >= 0) {
++            const auto it = u.expert_slot.find(victim);
++            if (it != u.expert_slot.end() && (slot < 0 || it->second == slot)) {
++                u.expert_slot.erase(it);
++            }
++        }
++        if (slot >= 0 && slot < (int) u.slot_expert.size() &&
++            (victim < 0 || u.slot_expert[(size_t) slot] == victim)) {
++            u.slot_expert[(size_t) slot] = -1;
++        }
++        if (slot >= 0 && slot < (int) u.slot_land.size()) {
++            u.slot_land[(size_t) slot] = 0;
++        }
++        if (slot >= 0 && slot < (int) u.slot_prov.size()) {
++            u.slot_prov[(size_t) slot] = 0;
++        }
++        u.slot_dirty = true;
++    }
++}
++
++static void bundle_mirror_hit(table_t & p, int slot, int32_t expert) {
++    if (!table_slot_paired(p)) {
++        return;
++    }
++    const bundle_t & b = g_bundles[(size_t) p.bundle_id];
++    for (int id : b.tables) {
++        if (id == table_bundle_leader_id(p)) {
++            continue;
++        }
++        table_t & u = g_tables[(size_t) id];
++        if (slot >= 0 && slot < (int) u.slot_prov.size()) {
++            u.slot_prov[(size_t) slot] = 0;
++        }
++        if (slot >= 0 && slot < (int) u.slot_land.size()) {
++            u.slot_land[(size_t) slot] = 0;
++        }
++    }
++    bundle_mirror_policy_entry(p, expert);
++}
++
+ // ---- wip/host-expert-dio-cache Phase 2: the bounded pinned host tier (L2) -------------------------
+ 
+ // Host-pool file I/O portability (issue #130, issue #274 follow-up).  The pool's DISK TIER is the read the
+@@ -5310,7 +5533,11 @@ static host_pool_t * table_pool_locked(table_t & t) {
+             // expert-bundles Stage 3: the per-table pool->arena exchange moves ONE slice at a time; a shared
+             // bundle record needs the paired exchange planned for Stage 4, so a bundle pool keeps its static
+             // layout (no sink demote) and falls back to the per-table exchange for unbundled pools.
+-            p.demote_ok   = !bundle_layout && (t.n_slices == 0 && t.host_bytes == t.expert_bytes);
++            // expert-bundles Stage 4: a bundle pool record IS one contiguous [up|down|gate] record whose
++            // stride matches the paired arena slot record, so the arena->pool demote is ONE D2H of
++            // `p.host_bytes` (paired sink exchange); per-table pools keep the historical unsplit rule.
++            p.demote_ok   = bundle_layout ? (t.n_slices == 0 && t.host_bytes == t.expert_bytes)
++                                          : (t.n_slices == 0 && t.host_bytes == t.expert_bytes);
+             if (bundle_layout) {
+                 const bundle_t & b = g_bundles[(size_t) t.bundle_id];
+                 for (int id : b.tables) {
+@@ -5936,7 +6163,12 @@ static bool pool_sink_near_mirror(const host_pool_t * p) {
+ static bool pool_sink_active(const host_pool_t * p) {
+     return g_pool_sink && p != nullptr && p->n_experts > 0 && p->slots < p->n_experts &&
+            p->demote_ok &&               // r273: a table whose demote cannot be expressed has no exchange
+-           !pool_sink_near_mirror(p);    // TODO #281
++           !pool_sink_near_mirror(p) &&  // TODO #281
++           // expert-bundles Stage 4: a paired bundle record is 2-3 slices wide, so one demote copies
++           // `bundle_stride`.  A deep-spill pool holding under half the tensor cannot hold the arena
++           // complement and its churn (demote D2H + refill) costs more than it saves (measured -14 % MTP at
++           // -lme 8); keep the paired exchange INERT for that shape and active when the pool covers > 50 %.
++           (!p->bundle_layout || (int64_t) p->slots * 2 > (int64_t) p->n_experts);
+ }
+ 
+ // The exchange headroom for one pool: an absolute override if one was given, else ~3 % of that table's
+@@ -9565,7 +9797,7 @@ static bool fill_slots_read_locked(table_t & t, const int32_t * experts, int k,
+     for (int i = 0; i < k; i++) {
+         jobs[(size_t) i].off = t.src_offs + (size_t) experts[i] * t.host_bytes + t.src_off;
+         jobs[(size_t) i].len = t.expert_bytes;
+-        jobs[(size_t) i].dst = (char *) t.arena + (size_t) i * t.expert_bytes;
++        jobs[(size_t) i].dst = table_slot_ptr(t, i);
+     }
+     const int64_t t0 = ggml_time_us();
+     pool_run_reads(t.src_fd, /*dio*/ false, t.src_align, jobs.data(), k);
+@@ -9644,10 +9876,360 @@ static cudaError_t fill_slot_from_host(table_t & t, void * dst, size_t expert, c
+     return err;
+ }
+ 
++// expert-bundles Stage 4: paired arena->pool sink exchange.  The bundle pool record is one contiguous
++// [up|down|gate] record of `pool.host_bytes` (== bundle host_stride), and the paired arena slot the victim
++// occupies has the same stride, so one D2H of the whole record moves every slice in one decision/event.
++static void pool_sink_demote_bundle_locked(table_t & t, host_pool_t & pool, int32_t victim,
++                                           const void * src_record, int skip_pool_slot, void * stream,
++                                           const int32_t * protect, int n_protect) {
++    if (!pool_sink_active(&pool) || pool.demote_split || pool.base == nullptr || pool.host_bytes == 0) {
++        return;
++    }
++    {
++        const auto hit = pool.expert_slot.find(victim);
++        if (hit != pool.expert_slot.end()) {
++            const int hs = hit->second;
++            if (hs >= 0 && hs < pool.slots && (size_t) hs < pool.slot_state.size() &&
++                pool.slot_state[(size_t) hs] == 1) {
++                // Already resident in the pool record: re-demoting would copy the same bytes and leave the
++                // old slot as an unreachable duplicate.  Just refresh its recency.
++                if ((size_t) victim < pool.last.size()) {
++                    pool.last[(size_t) victim] = ++pool.clock;
++                }
++                return;
++            }
++        }
++    }
++    if (pool_sink_fault()) {
++        g_sink_decl_copy++;
++        return;
++    }
++    int s_sink = pool_free_slot_locked(pool, 0);
++    if (s_sink < 0) {
++        // Prefer reclaiming a duplicate (its expert is already in all sibling arenas); never the slot the
++        // incoming fill is reading, and never a slot still draining or pinned by a CPU reader.
++        int32_t best = -1, best_last = 0;
++        for (int s2 = 0; s2 < pool.slots; s2++) {
++            const int32_t e2 = pool.slot_expert[(size_t) s2];
++            if (e2 < 0 || e2 == victim || s2 == skip_pool_slot) {
++                continue;
++            }
++            if ((size_t) s2 >= pool.slot_state.size() || pool.slot_state[(size_t) s2] != 1) {
++                continue;
++            }
++            if (t.expert_slot.find(e2) == t.expert_slot.end()) {
++                continue;
++            }
++            if (!pool_slot_drained_locked(pool, s2)) {
++                continue;
++            }
++            if (pool_slot_cpu_readers_busy(pool, s2)) {
++                continue;
++            }
++            const int32_t l2 = e2 < (int32_t) pool.last.size() ? (int32_t) pool.last[(size_t) e2] : 0;
++            if (best < 0 || l2 < best_last) {
++                best = s2;
++                best_last = l2;
++            }
++        }
++        if (best >= 0) {
++            s_sink = best;
++            g_sink_evicted++;
++        } else {
++            g_sink_decl_noslot++;
++            return;
++        }
++    }
++    if (s_sink < 0) {
++        g_sink_decl_noslot++;
++        return;
++    }
++    int32_t prev_fence = pool_slot_cpu_unpublish_locked(pool, s_sink);
++    if (prev_fence == -2 || !pool_slot_drained_locked(pool, s_sink)) {
++        pool_slot_cpu_republish_locked(pool, s_sink, prev_fence);
++        g_sink_decl_noslot++;
++        return;
++    }
++    const bool copy_ok = cudaMemcpyAsync(pool.base + (size_t) s_sink * pool.host_bytes, src_record,
++                                         pool.host_bytes, cudaMemcpyDeviceToHost,
++                                         (cudaStream_t) stream) == cudaSuccess;
++    if (!copy_ok) {
++        (void) cudaGetLastError();
++        pool_slot_cpu_republish_locked(pool, s_sink, prev_fence);
++        g_sink_decl_copy++;
++        return;
++    }
++    (void) pool_slot_record_locked(pool, s_sink, t.device >= 0 ? t.device : 0, stream);
++    pool_slot_assign_locked(pool, s_sink, victim, /*publish_cpu_fence=*/false);
++    if ((int) pool.slot_demoted.size() == pool.slots) {
++        pool.slot_demoted[(size_t) s_sink] = 1;
++    }
++    g_sink_copies++;
++    g_sink_bytes += (int64_t) pool.host_bytes;
++    g_bundle_vram_sink_demotes++;
++    g_bundle_vram_sink_bytes += (uint64_t) pool.host_bytes;
++}
++
++// expert-bundles Stage 4: the paired-slot access path.  One logical residency decision per bundle expert:
++// the bundle leader's map/LRU is canonical, every sibling's map is mirrored, and a miss fills every sibling
++// slice into its slot_off inside the paired slot record (one logical fill, one sink exchange event).  The
++// per-table fallback (declined/fused/split/MOE_EXPERT_BUNDLE=0) never enters here.
++static moe_cache_alias access_bundle_locked(table_t & self, int32_t expert, void * stream,
++                                            const int32_t * protect, int n_protect,
++                                            bool * out_cold, decode_prefetch_ctx_t * prefetch) {
++    const int lid = table_bundle_leader_id(self);
++    if (lid < 0 || lid >= (int) g_tables.size()) {
++        return { nullptr, false };
++    }
++    table_t & p = g_tables[(size_t) lid];
++    const bundle_t & b = g_bundles[(size_t) p.bundle_id];
++    const bool owner_access = (&self == &p);
++    if (stream != nullptr) {
++        for (int id : b.tables) {
++            g_tables[(size_t) id].last_compute_stream = stream;
++        }
++    }
++    const bool cold_ok = table_cold_ok(p) || pool_cold_slot_locked(p, expert) >= 0;
++    const auto is_protected = [&](int32_t e) {
++        for (int i = 0; i < n_protect; i++) {
++            if (protect[i] == e) {
++                return true;
++            }
++        }
++        return false;
++    };
++    const int admit = g_admit;
++    // shared per-id clock + periodic LFRU decay (only the leader's arrays drive the decision; the scalars
++    // are copied to the siblings so a mirror-aware consumer sees one timeline).
++    p.clock++;
++    const int64_t prev_last_decay = p.last_decay;
++    decay_locked(p);
++    for (int id : b.tables) {
++        table_t & u = g_tables[(size_t) id];
++        u.clock = p.clock;
++        if (p.last_decay != prev_last_decay) {
++            u.last_decay = p.last_decay;
++            if (u.count.size() == p.count.size()) { u.count = p.count; }
++            if (u.ghost.size() == p.ghost.size()) { u.ghost = p.ghost; }
++            if (u.last.size()  == p.last.size())  { u.last  = p.last;  }
++        }
++    }
++    const auto cold_serve = [&]() {
++        if (cold_ok && out_cold != nullptr) {
++            if (p.host_dev == nullptr) {
++                pool_cold_touch_and_fence_locked(p, expert, pool_cold_slot_locked(p, expert));
++            }
++            *out_cold = true;
++            g_acc_colds++;
++            g_cold_bytes += (int64_t) self.expert_bytes;
++        }
++        return moe_cache_alias{ nullptr, false };
++    };
++    const auto hit_it = p.expert_slot.find(expert);
++    if (hit_it != p.expert_slot.end()) {
++        const int slot = hit_it->second;
++        self.hits++;
++        if (owner_access && expert >= 0 && expert < (int32_t) p.count.size()) {
++            p.count[(size_t) expert]++;
++            p.last[(size_t) expert] = p.clock;
++        }
++        if (slot >= 0 && slot < (int) p.slot_prov.size()) { p.slot_prov[(size_t) slot] = 0; }
++        if (slot >= 0 && slot < (int) p.slot_land.size()) { p.slot_land[(size_t) slot] = 0; }
++        bundle_mirror_hit(p, slot, expert);
++        g_acc_hits++;
++        return { table_slot_ptr(self, slot), true };
++    }
++    self.misses++;
++    if (expert >= 0 && expert < (int32_t) p.ghost.size()) {
++        p.ghost[(size_t) expert]++;
++        bundle_mirror_policy_entry(p, expert);
++    }
++    if (p.slots <= 0) {
++        return cold_serve();
++    }
++    int     slot   = -1;
++    int32_t victim = -1;
++    if ((int) p.expert_slot.size() < p.slots) {
++        for (int s = 0; s < p.slots; s++) {
++            if (p.slot_expert[(size_t) s] < 0) { slot = s; break; }
++        }
++    }
++    if (slot < 0) {
++        for (int s = 0; s < p.slots; s++) {
++            const int32_t e = p.slot_expert[(size_t) s];
++            if (e < 0 || is_protected(e)) { continue; }
++            if (victim < 0 || p.count[(size_t) e] < p.count[(size_t) victim] ||
++                (p.count[(size_t) e] == p.count[(size_t) victim] && p.last[(size_t) e] < p.last[(size_t) victim])) {
++                victim = e;
++                slot   = s;
++            }
++        }
++        bool reject = false;
++        if (slot >= 0 && cold_ok && out_cold != nullptr) {
++            const bool prov = g_prov_evict && slot < (int) p.slot_prov.size() && p.slot_prov[(size_t) slot] != 0;
++            if (!prov && victim >= 0) {
++                if (admit == 1) {
++                    reject = p.ghost[(size_t) expert] <= p.count[(size_t) victim];
++                } else if (admit == 2) {
++                    reject = p.ghost[(size_t) expert] < g_touch;
++                }
++            }
++        }
++        if (reject) {
++            if (p.host_dev == nullptr) {
++                pool_cold_touch_and_fence_locked(p, expert, pool_cold_slot_locked(p, expert));
++            }
++            g_cold_admits++;
++            g_acc_colds++;
++            g_cold_bytes += (int64_t) self.expert_bytes;
++            *out_cold = true;
++            return { nullptr, false };
++        }
++        if (slot >= 0) {
++            bundle_mirror_slot_clear(p, slot, victim);
++            self.evictions++;
++            g_bundle_vram_evictions++;
++        }
++    }
++    if (slot < 0) {
++        return cold_serve();
++    }
++    bundle_mirror_slot_assign(p, slot, expert);
++    if (expert >= 0 && expert < (int32_t) p.count.size()) {
++        p.count[(size_t) expert]++;
++        p.last[(size_t) expert] = p.clock;
++        p.ghost[(size_t) expert] = 0;
++    }
++    bundle_mirror_policy_entry(p, expert);
++    self.fills++;
++    if (g_fill) {
++        size_t fill_bytes = 0;
++        for (int id : b.tables) {
++            fill_bytes += g_tables[(size_t) id].expert_bytes;
++        }
++        g_acc_fills++;
++        g_fill_bytes += (int64_t) fill_bytes;
++        bool ok = true;
++        cudaError_t err = cudaSuccess;
++        bool no_src = false;
++        const char * why = nullptr;
++        host_pool_t * pool = table_pool_locked(p);
++        // Paired arena->pool sink exchange of the victim BEFORE the slot is overwritten.
++        if (pool_sink_active(pool) && victim >= 0 && pool != nullptr &&
++            (int64_t) pool->slots + (int64_t) p.slots > (int64_t) p.n_experts) {
++            char * const victim_record = (char *) p.arena + (size_t) slot * table_slot_stride(p);
++            pool_sink_demote_bundle_locked(p, *pool, victim, victim_record, -1, stream, protect, n_protect);
++        }
++        bool filled_fast = false;
++        // Fast path: a bundle pool holding this expert already has one contiguous [up|down|gate] record;
++        // copy the whole record into the paired arena slot in one D2D (or pinned H2D) transfer.
++        if (pool != nullptr && pool->bundle_layout && pool_matches_table(*pool, p) && !pool->failed &&
++            pool->base != nullptr && pool->base_dev != nullptr) {
++            int ps = -1;
++            (void) pool_peek_locked(*pool, expert, &ps);
++            if (ps >= 0) {
++                static const bool pool_h2d = getenv("MOE_HOST_POOL_H2D") != nullptr;
++                const char * const src = pool_h2d
++                    ? (const char *) pool->base + (size_t) ps * pool->host_bytes
++                    : (const char *) pool->base_dev + (size_t) ps * pool->host_bytes;
++                char * const dst = (char *) p.arena + (size_t) slot * table_slot_stride(p);
++                const cudaError_t e2 = cudaMemcpyAsync(dst, src, pool->host_bytes,
++                                                       pool_h2d ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice,
++                                                       (cudaStream_t) stream);
++                if (e2 == cudaSuccess) {
++                    // Paired sink exchange keeps the pool copy (no per-table retire): with a pool wider than
++                    // the arena complement there are always >= pool.slots + arena.slots - n_experts surplus
++                    // duplicate records to reclaim, so retiring the promoted source is unnecessary churn.
++                    expert_src_t fake;
++                    fake.pool_slot = ps;
++                    expert_src_done(p, pool, fake, stream, /*retire*/ false);
++                    filled_fast = true;
++                } else {
++                    (void) cudaGetLastError();
++                }
++            }
++        }
++        if (!filled_fast) {
++            // Resolve + copy + record the drain marker ONE sibling at a time: a bounce entry is only marked
++            // busy by `expert_src_done`, so acquiring two siblings' sources before issuing either copy would
++            // hand both the same ring entry and let the second sibling's read overwrite the first's bytes
++            // (measured: the paired up slice received the down slice for evicted-in experts).
++            for (int id : b.tables) {
++                table_t * const u  = &g_tables[(size_t) id];
++                host_pool_t *   pu = table_pool_locked(*u);
++                const bool direct = g_gtt_arena && g_pool_transport == POOL_TR_FILE && direct_fill_wanted() &&
++                                    table_direct_readable(*u);
++                if (direct) {
++                    if (!fill_slot_direct_locked(*u, table_slot_ptr(*u, slot), expert, stream)) {
++                        no_src = true;
++                        why    = "the direct buffered read into the paired slot failed";
++                        ok = false;
++                        break;
++                    }
++                    continue;
++                }
++                expert_src_t fsrc;
++                if (!expert_host_src(*u, expert, pu, /*allow_empty_fill*/ true, &fsrc, &why,
++                                     /*prefill*/ false, /*decode_miss*/ true, stream, prefetch)) {
++                    no_src = true;
++                    ok = false;
++                    break;
++                }
++                bool queued = false;
++                err = copy_slot_from_src(*u, table_slot_ptr(*u, slot), fsrc,
++                                         (cudaStream_t) stream, &queued);
++                // Record the source drain marker now (paired exchange keeps the pool copy: no retire).
++                expert_src_done(*u, pu, fsrc, stream, /*retire*/ false);
++                if (err != cudaSuccess) {
++                    ok = false;
++                    break;
++                }
++            }
++            if (!ok) {
++                (void) cudaGetLastError();
++            }
++        }
++        if (!ok) {
++            bundle_mirror_slot_clear(p, slot, expert);
++            for (int id : b.tables) {
++                table_t & u = g_tables[(size_t) id];
++                u.fill_failed = true;
++                if (expert >= 0 && expert < (int32_t) u.count.size()) {
++                    u.count[(size_t) expert] = 0;
++                }
++                u.slot_dirty = true;
++            }
++            self.fills--;
++            g_acc_fills--;
++            g_fill_bytes -= (int64_t) fill_bytes;
++            g_fill_fail++;
++            static bool warned_bundle = false;
++            if (!warned_bundle) {
++                warned_bundle = true;
++                GGML_LOG_WARN("%s: paired fill failed layer=%d expert=%d: %s; the paired slot is NOT resident "
++                              "(all %zu sibling table(s) declined)\n", __func__, p.layer, expert,
++                              no_src ? (why != nullptr ? why : "no source") : cudaGetErrorString(err),
++                              b.tables.size());
++            }
++            if (cold_ok && out_cold != nullptr) {
++                *out_cold = true;
++                g_acc_colds++;
++                g_cold_bytes += (int64_t) self.expert_bytes;
++            }
++            return { nullptr, false };
++        }
++        g_bundle_vram_fills++;
++    }
++    return { table_slot_ptr(self, slot), true };
++}
++
+ moe_cache_alias access_locked(table_t & t, int32_t expert, void * stream,
+                               const int32_t * protect = nullptr, int n_protect = 0,
+                               bool * out_cold = nullptr,
+                               decode_prefetch_ctx_t * prefetch = nullptr) {
++    if (table_slot_paired(t)) {
++        return access_bundle_locked(t, expert, stream, protect, n_protect, out_cold, prefetch);
++    }
+     if (stream != nullptr) {
+         t.last_compute_stream = stream;
+     }
+@@ -9681,7 +10263,7 @@ moe_cache_alias access_locked(table_t & t, int32_t expert, void * stream,
+             t.slot_land[hit_it->second] = 0;
+         }
+         g_acc_hits++;
+-        return { (char *) t.arena + (size_t) hit_it->second * t.expert_bytes, true };
++        return { table_slot_ptr(t, hit_it->second), true };
+     }
+ 
+     t.misses++;
+@@ -9811,7 +10393,7 @@ moe_cache_alias access_locked(table_t & t, int32_t expert, void * stream,
+         }
+         g_acc_fills++;
+         g_fill_bytes += (int64_t) t.expert_bytes;
+-        char * dst = (char *) t.arena + (size_t) slot * t.expert_bytes;
++        char * dst = table_slot_ptr(t, slot);
+         host_pool_t * pool = table_pool_locked(t);
+ 
+         // TODO #87 -- the pool is a LAYOUT, not a churning cache.  Its content is decided in bulk by
+@@ -10048,7 +10630,7 @@ moe_cache_alias access_locked(table_t & t, int32_t expert, void * stream,
+         // failure block always returns, but a trap: any future fallback that continued past that block would
+         // publish this slot as drained although no copy was ever issued.
+     }
+-    return { (char *) t.arena + (size_t) slot * t.expert_bytes, true };
++    return { table_slot_ptr(t, slot), true };
+ }
+ 
+ 
+@@ -10144,6 +10726,23 @@ void apply_prefill_seed_locked(table_t & t) {
+         return;   // counted once, by the heat seed above (which always runs first)
+     }
+     // Rank order.  From the tally: descending prefill frequency (expert id asc on a tie).
++    // Stage 4: bundled siblings share one slot map, so they must seed the SAME experts into the SAME
++    // slots; rank by the summed sibling tally (which is also the bundle pool's ranking input).
++    std::vector<int64_t> comb_tally;
++    const std::vector<int64_t> * tally_p = &t.prefill_count;
++    if (table_slot_paired(t)) {
++        comb_tally.assign((size_t) t.n_experts, 0);
++        const bundle_t & b = g_bundles[(size_t) t.bundle_id];
++        for (int id : b.tables) {
++            const table_t & u = g_tables[(size_t) id];
++            if ((int) u.prefill_count.size() == t.n_experts) {
++                for (int e = 0; e < t.n_experts; e++) {
++                    comb_tally[(size_t) e] += u.prefill_count[(size_t) e];
++                }
++            }
++        }
++        tally_p = &comb_tally;
++    }
+     std::vector<int32_t> rank((size_t) t.n_experts);
+     for (int e = 0; e < t.n_experts; e++) {
+         rank[(size_t) e] = e;
+@@ -10151,14 +10750,14 @@ void apply_prefill_seed_locked(table_t & t) {
+     if (from_tally) {
+         int64_t total = 0;
+         for (int e = 0; e < t.n_experts; e++) {
+-            total += t.prefill_count[(size_t) e];
++            total += (*tally_p)[(size_t) e];
+         }
+         if (total <= 0) {
+             return;
+         }
+         std::sort(rank.begin(), rank.end(), [&](int32_t a, int32_t b) {
+-            if (t.prefill_count[(size_t) a] != t.prefill_count[(size_t) b]) {
+-                return t.prefill_count[(size_t) a] > t.prefill_count[(size_t) b];
++            if ((*tally_p)[(size_t) a] != (*tally_p)[(size_t) b]) {
++                return (*tally_p)[(size_t) a] > (*tally_p)[(size_t) b];
+             }
+             return a < b;
+         });
+@@ -10179,7 +10778,7 @@ void apply_prefill_seed_locked(table_t & t) {
+     const bool           batched = fill_slots_read_locked(t, rank.data(), k, batch_ok);
+     for (int i = 0; i < k; i++) {
+         const int32_t e  = rank[(size_t) i];
+-        void *        dst = (char *) t.arena + (size_t) i * t.expert_bytes;
++        void *        dst = table_slot_ptr(t, i);
+         if (batched) {
+             if (!batch_ok[(size_t) i]) {
+                 ok = false;   // the serial arm's failure path, one slot later or sooner
+@@ -10262,14 +10861,43 @@ void apply_heat_seed_locked(table_t & t) {
+     }
+     // TODO #88: rank by the DECODE band (with the combined vector as the fallback), because the arena serves
+     // the decode/verify band.  `heat`'s own total is what decides whether there is a prior at all.
+-    const std::vector<uint32_t> & rank_by = heat_rank_vec(t);
++    // Stage 4: bundled siblings seed the SAME slots, so rank by the SUM of the siblings' priors.
++    std::vector<uint32_t> comb_heat, comb_heat_dec;
++    const std::vector<uint32_t> * rank_by_p = &heat_rank_vec(t);
+     uint64_t total = 0;
+     for (uint32_t v : t.heat) {
+         total += v;
+     }
++    if (table_slot_paired(t)) {
++        comb_heat.assign((size_t) t.n_experts, 0u);
++        comb_heat_dec.assign((size_t) t.n_experts, 0u);
++        bool any_dec = false;
++        const bundle_t & b = g_bundles[(size_t) t.bundle_id];
++        for (int id : b.tables) {
++            const table_t & u = g_tables[(size_t) id];
++            if ((int) u.heat.size() == t.n_experts) {
++                for (int e = 0; e < t.n_experts; e++) {
++                    const uint64_t v = (uint64_t) comb_heat[(size_t) e] + u.heat[(size_t) e];
++                    comb_heat[(size_t) e] = v > 0xffffffffull ? 0xffffffffu : (uint32_t) v;
++                }
++            }
++            if ((int) u.heat_dec.size() == t.n_experts) {
++                for (int e = 0; e < t.n_experts; e++) {
++                    const uint64_t v = (uint64_t) comb_heat_dec[(size_t) e] + u.heat_dec[(size_t) e];
++                    comb_heat_dec[(size_t) e] = v > 0xffffffffull ? 0xffffffffu : (uint32_t) v;
++                    if (u.heat_dec[(size_t) e] != 0) { any_dec = true; }
++                }
++            }
++        }
++        total = 0;
++        const std::vector<uint32_t> & chosen = any_dec ? comb_heat_dec : comb_heat;
++        for (uint32_t v : chosen) { total += v; }
++        rank_by_p = &chosen;
++    }
+     if (total == 0) {
+         return;
+     }
++    const std::vector<uint32_t> & rank_by = *rank_by_p;
+     std::vector<int32_t> rank((size_t) t.n_experts);
+     for (int e = 0; e < t.n_experts; e++) {
+         rank[(size_t) e] = e;
+@@ -10296,7 +10924,7 @@ void apply_heat_seed_locked(table_t & t) {
+     const bool           batched = fill_slots_read_locked(t, rank.data(), k, batch_ok);
+     for (int i = 0; i < k; i++) {
+         const int32_t e   = rank[(size_t) i];
+-        void *        dst = (char *) t.arena + (size_t) i * t.expert_bytes;
++        void *        dst = table_slot_ptr(t, i);
+         if (batched) {
+             if (!batch_ok[(size_t) i]) {
+                 ok = false;
+@@ -10891,6 +11519,7 @@ static __device__ __forceinline__ void moe_cache_policy_copy(char * __restrict__
+ // entry a no-op: the host has already copied those experts (they are in neither tier, so they come from the
+ // mapping/the disk) into the destination before this kernel runs on the same stream.
+ static __global__ void moe_cache_stage_kernel(char * __restrict__ dst, const char * __restrict__ arena,
++                                              int64_t arena_stride,
+                                               const char * __restrict__ host_dev, const int32_t * __restrict__ prs,
+                                               int slots, int64_t expert_bytes, int64_t host_bytes,
+                                               int64_t src_off, int64_t rows, int64_t row_bytes, int64_t host_pitch,
+@@ -10903,7 +11532,7 @@ static __global__ void moe_cache_stage_kernel(char * __restrict__ dst, const cha
+     const int s   = prs != nullptr ? prs[e] : -1;
+     if (s >= 0 && s < slots) {
+         if (arena != nullptr) {
+-            moe_cache_policy_copy(d, arena + (int64_t) s * expert_bytes, (size_t) expert_bytes, tid, nt);
++            moe_cache_policy_copy(d, arena + (int64_t) s * arena_stride, (size_t) expert_bytes, tid, nt);
+         }
+         return;
+     }
+@@ -10998,7 +11627,8 @@ static bool prefill_l1_weight_ok(int device, const table_t & t) {
+         t.n_experts <= 0 || t.expert_bytes == 0) {
+         return false;
+     }
+-    if (ggml_cuda_mmb_routed_weight_ok(device, t.wtype, t.ne0, t.n_experts, t.arena, t.expert_bytes)) {
++    if (ggml_cuda_mmb_routed_weight_ok(device, t.wtype, t.ne0, t.n_experts, table_slot_base(t),
++                                       table_slot_stride(t))) {
+         return true;
+     }
+     return ggml_is_quantized(t.wtype) && t.wtype != GGML_TYPE_TQ1_0 && t.wtype != GGML_TYPE_TQ2_0;
+@@ -11064,7 +11694,8 @@ static void prefill_l1_materialize_entry_locked(const prefill_l1_entry_t & e, vo
+     }
+     device_guard dg(e.device);
+     moe_cache_stage_kernel<<<e.n_experts, 256, 0, (cudaStream_t) stream>>>(
+-        (char *) e.dst, (const char *) e.arena, nullptr, e.prs_dev,
++        (char *) e.dst, (const char *) e.arena, (int64_t) (e.slot_stride ? e.slot_stride : e.expert_bytes),
++        nullptr, e.prs_dev,
+         e.slots, (int64_t) e.expert_bytes, (int64_t) e.expert_bytes,
+         0, 0, 0, 0, 0, nullptr, 0, /*skip_miss*/ 1);
+     (void) cudaGetLastError();
+@@ -11099,7 +11730,7 @@ static void prefill_l1_materialize_arena_locked(int device, void * arena, void *
+         const prefill_l1_entry_t & e = g_prefill_l1_staged[i];
+         const bool match = (arena == nullptr)
+             ? (device < 0 || e.device == device)
+-            : (e.device == device && e.arena == arena);
++            : (e.device == device && (e.arena_base != nullptr ? e.arena_base : e.arena) == arena);
+         if (match) {
+             to_mat.push_back(e);
+         } else {
+@@ -11142,7 +11773,9 @@ static void prefill_l1_record_locked(const table_t & t, int32_t * prs_dev, void
+     e.device       = t.device;
+     e.dst          = dst;
+     e.bytes        = bytes;
+-    e.arena        = t.arena;
++    e.arena        = (void *) table_slot_base(t);
++    e.arena_base   = t.arena;
++    e.slot_stride  = table_slot_stride(t);
+     e.prs_dev      = prs_dev;
+     e.slots        = t.slots;
+     e.n_experts    = t.n_experts;
+@@ -11271,7 +11904,7 @@ static __global__ void moe_cache_gather_kernel(
+         const int32_t * __restrict__ ids, size_t nb0, size_t nb1,
+         int n_used, int n_tok, int n_experts, int n_split,
+         int64_t expert_bytes, int64_t host_bytes, int64_t src_off, int64_t host_pitch, int split_axis,
+-        const char * __restrict__ arena, const int32_t * __restrict__ prs, int slots,
++        const char * __restrict__ arena, int64_t arena_stride, const int32_t * __restrict__ prs, int slots,
+         const char * __restrict__ pool_dev, int64_t pool_stride, int skip_miss, int skip_arena,
+         const uint32_t * __restrict__ used_mask, unsigned long long * __restrict__ read_bytes) {
+     const int e = blockIdx.x % n_experts;
+@@ -11311,7 +11944,7 @@ static __global__ void moe_cache_gather_kernel(
+             if (skip_arena) {
+                 return;   // MMQ/MMB reads this L1-resident expert directly from `arena`
+             }
+-            src  = arena + (int64_t) r * expert_bytes;
++            src  = arena + (int64_t) r * arena_stride;
+             flat = true;
+             src_is_host = false;   // device-to-device: no link traffic
+         } else if (r <= -2 && pool_dev != nullptr) {
+@@ -11503,7 +12136,46 @@ static void free_table_buffers_locked(table_t & t) {
+     // and the heat mirrors bump for themselves, the remap/routing staging does not.  Bump once here so no
+     // buffer this function frees can be replayed against.
+     ggml_cuda_graph_mem_freed(t.device >= 0 ? t.device : 0);
+-    if (t.arena != nullptr) {
++    bool paired_arena_handled = false;
++    if (table_slot_paired(t)) {
++        paired_arena_handled = true;
++        const int lid = table_bundle_leader_id(t);
++        table_t & ldr = g_tables[(size_t) lid];
++        void * const shared      = ldr.arena != nullptr ? ldr.arena : t.arena;
++        const size_t shared_res  = ldr.arena != nullptr ? ldr.arena_reserved : t.arena_reserved;
++        const int    shared_sl   = ldr.arena != nullptr ? ldr.slots : t.slots;
++        const bool   shared_gtt  = ldr.arena != nullptr ? ldr.arena_in_gtt : t.arena_in_gtt;
++        if (shared != nullptr) {
++            prefill_l1_materialize_arena_locked(t.device, shared, nullptr, /*sync_after=*/true);
++            table_t free_view = ldr;
++            free_view.arena_in_gtt = shared_gtt;
++            free_arena_backing(t.device, shared, shared_res, shared_sl, free_view);
++        }
++        const bundle_t & b = g_bundles[(size_t) t.bundle_id];
++        for (int id : b.tables) {
++            table_t & u = g_tables[(size_t) id];
++            if (u.arena != nullptr) {
++                arena_bytes_delta(u.device, (int64_t) u.slots, (int64_t) u.expert_bytes, -1);
++            }
++            u.arena             = nullptr;
++            u.arena_reserved    = 0;
++            u.arena_in_gtt      = false;
++            u.slots             = 0;
++            u.allocated         = false;
++            u.identity          = false;
++            u.identity_declined = false;
++            u.identity_pending  = false;
++            u.remap_n_used      = 0;
++            u.remap_n_tok       = 0;
++            u.remap_prefill     = false;
++            u.slot_dirty        = true;
++            u.slot_expert.clear();
++            u.slot_prov.clear();
++            u.slot_land.clear();
++            u.expert_slot.clear();
++        }
++    }
++    if (!paired_arena_handled && t.arena != nullptr) {
+         prefill_l1_materialize_arena_locked(t.device, t.arena, nullptr, /*sync_after=*/true);
+         free_arena_backing(t.device, t.arena, t.arena_reserved, t.slots, t);
+         t.arena_reserved = 0;
+@@ -11526,7 +12198,9 @@ static void free_table_buffers_locked(table_t & t) {
+     (void) cudaGetLastError();   // fail soft: a bad free must not abort a run
+ 
+     pool_sink_on_table_standdown_locked(t, /*synced=*/true);
+-    arena_bytes_delta(t.device, (int64_t) t.slots, (int64_t) t.expert_bytes, -1);
++    if (!paired_arena_handled) {
++        arena_bytes_delta(t.device, (int64_t) t.slots, (int64_t) t.expert_bytes, -1);
++    }
+     t.slots             = 0;
+     t.allocated         = false;
+     t.identity          = false;
+@@ -11551,7 +12225,7 @@ static void alloc_table_identity_serial_locked(table_t & t) {
+     device_guard dg(t.device);
+     bool ok = true;
+     for (int e = 0; e < t.n_experts && ok; ++e) {
+-        void * dst = (char *) t.arena + (size_t) e * t.expert_bytes;
++        void * dst = table_slot_ptr(t, e);
+         const cudaError_t err = fill_slot_from_host(t, dst, (size_t) e, (cudaStream_t) 0);
+         if (err != cudaSuccess) {
+             (void) cudaGetLastError();
+@@ -11585,6 +12259,24 @@ static void alloc_table_identity_serial_locked(table_t & t) {
+     }
+ }
+ 
++static void bundle_pool_rerank_if_ready_locked(table_t & t) {
++    if (!table_slot_paired(t)) {
++        pool_rerank_from_heat_locked(t);
++        return;
++    }
++    const bundle_t & b = g_bundles[(size_t) t.bundle_id];
++    for (int id : b.tables) {
++        if (!g_tables[(size_t) id].allocated) {
++            return;
++        }
++    }
++    table_t & ldr = g_tables[(size_t) b.tables[0]];
++    if (ldr.slots <= 0 || ldr.arena == nullptr) {
++        return;
++    }
++    pool_rerank_from_heat_locked(ldr);
++}
++
+ void alloc_table_locked(table_t & t, int slots, bool defer_identity = false) {
+     // The arena and the remap staging are all raw cudaMalloc'd on
+     // `t.device`, so make it current for the whole function.  `alloc_all_locked` runs the sweep on
+@@ -11604,7 +12296,23 @@ void alloc_table_locked(table_t & t, int slots, bool defer_identity = false) {
+         if (slots <= 0) { g_pool_overflow_all_mirrored = false; }
+         return;
+     }
+-    const int  arena_slots  = slots;
++    const bool paired = table_slot_paired(t);
++    table_t * const leader = paired ? table_bundle_leader(t) : nullptr;
++    const bool shared_view = paired && leader != &t;
++    if (shared_view) {
++        if (leader->arena == nullptr || leader->slots <= 0) {
++            t.arena        = nullptr;
++            t.slots        = 0;
++            t.allocated    = true;
++            t.alloc_failed = leader->alloc_failed;
++            return;
++        }
++        t.arena          = leader->arena;
++        t.arena_reserved = leader->arena_reserved;
++        t.arena_in_gtt   = leader->arena_in_gtt;
++        t.slots          = leader->slots;
++    }
++    const int  arena_slots  = shared_view ? t.slots : slots;
+     // The quantized `MUL_MAT_ID` MMQ reads a full K tile, so the last row of a slot's expert over-reads
+     // into the NEXT slot's head, and the head of an empty (never-filled) slot is uninitialized
+     // `cudaMalloc` memory - usually NaN, and `NaN * 0 = NaN` poisons the tile -> the repeated-`/`
+@@ -11614,6 +12322,7 @@ void alloc_table_locked(table_t & t, int slots, bool defer_identity = false) {
+     // evicted slot keeps its finite bytes, so the invariant holds for the life of the arena with no
+     // per-token work.  (This mirrors the gather's head guard; that guard alone did not cover the arena.)
+     const size_t head_pad   = t.expert_bytes < 512 ? t.expert_bytes : 512;
++    const size_t arena_stride = paired ? t.slot_stride : t.expert_bytes;
+     // WIP r42 (TODO #42): a failed slot allocation no longer drops the table to 0 slots.  Try the
+     // requested size; then the exact largest size the free VRAM can hold (`cudaMemGetInfo` -- one call,
+     // lands *at* the max); then a 0.95 geometric descent for the fragmentation case (a failed
+@@ -11621,10 +12330,13 @@ void alloc_table_locked(table_t & t, int slots, bool defer_identity = false) {
+     // slot count that actually allocates.
+     const bool use_slab = ggml_cuda_slab_enabled() && !g_gtt_arena;   // the GTT tier has no slab
+     const auto arena_size_of = [&](int n) -> size_t {
+-        return (size_t) n * t.expert_bytes + head_pad;
++        return (size_t) n * arena_stride + head_pad;
+     };
+     int got_slots = 0;
+     auto try_arena = [&](int n) -> bool {
++        if (shared_view) {
++            return leader->arena != nullptr && leader->slots > 0;
++        }
+         // wip/apu-expert-gtt P3: the UMA arm -- the arena IS the GTT store.  A `-sm tensor` split over several
+         // APUs would reserve from each device's own store.  `arena_reserved` is the exact reserved size, which
+         // is what `free_arena_backing` hands back.
+@@ -11656,14 +12368,16 @@ void alloc_table_locked(table_t & t, int slots, bool defer_identity = false) {
+             t.arena_reserved = unit > 0 ? unit * ((want + unit - 1) / unit) : want;
+             return true;
+         }
+-        if (cudaMalloc(&t.arena, (size_t) n * t.expert_bytes + head_pad) == cudaSuccess) {
++        if (cudaMalloc(&t.arena, (size_t) n * arena_stride + head_pad) == cudaSuccess) {
+             return true;
+         }
+         (void) cudaGetLastError();   // clear sticky error; fail soft (issue #33 lesson)
+         t.arena = nullptr;
+         return false;
+     };
+-    if (use_slab) {
++    if (shared_view) {
++        got_slots = t.slots;
++    } else if (use_slab) {
+         // The slab rounds to arena units, so a smaller slot count can still fit a smaller free run.
+         if (try_arena(arena_slots)) {
+             got_slots = arena_slots;
+@@ -11678,9 +12392,9 @@ void alloc_table_locked(table_t & t, int slots, bool defer_identity = false) {
+         got_slots = arena_slots;
+     } else {
+         size_t free_b = 0, total_b = 0;
+-        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && t.expert_bytes > 0) {
++        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && arena_stride > 0) {
+             const size_t usable = free_b > head_pad ? free_b - head_pad : 0;
+-            const int fit = (int) std::min<size_t>(usable / t.expert_bytes, (size_t) arena_slots);
++            const int fit = (int) std::min<size_t>(usable / arena_stride, (size_t) arena_slots);
+             if (fit > 0 && try_arena(fit)) {
+                 got_slots = fit;
+             }
+@@ -11723,13 +12437,15 @@ void alloc_table_locked(table_t & t, int slots, bool defer_identity = false) {
+     if (g_arena_sizing_done && got_slots < t.n_experts) {
+         g_pool_overflow_all_mirrored = false;
+     }
+-    const size_t arena_size = (size_t) slots * t.expert_bytes + head_pad;
+-    if (t.arena_in_gtt) {
+-        // The GTT store is host-writable by construction (it is how the loader fills it), so the head-guard
+-        // zeroing is a plain `memset` rather than a device call on registered host memory.
+-        memset(t.arena, 0, arena_size);
+-    } else {
+-        (void) cudaMemset(t.arena, 0, arena_size);
++    const size_t arena_size = shared_view ? 0 : ((size_t) slots * arena_stride + head_pad);
++    if (!shared_view) {
++        if (t.arena_in_gtt) {
++            // The GTT store is host-writable by construction (it is how the loader fills it), so the head-guard
++            // zeroing is a plain `memset` rather than a device call on registered host memory.
++            memset(t.arena, 0, arena_size);
++        } else {
++            (void) cudaMemset(t.arena, 0, arena_size);
++        }
+     }
+     t.slot_expert.assign(slots, -1);
+     t.slot_prov.assign(slots, 0);
+@@ -11801,7 +12517,7 @@ void alloc_table_locked(table_t & t, int slots, bool defer_identity = false) {
+     // TODO #87: NOW the arena content is known (heat seed + prefill seed), so lay the host pool out as its
+     // complement, ranked by the same prior.  Doing it here (not only at the first decode pass) is what
+     // makes the PREFILL's staging read from the pool instead of the file.
+-    pool_rerank_from_heat_locked(t);
++    bundle_pool_rerank_if_ready_locked(t);
+     // Account the count ACTUALLY allocated (`slots`/`t.slots`), not the requested `arena_slots`: on a
+     // shrunk table the two differ and the old `arena_slots` accounting over-reported the arena.
+     arena_bytes_delta(t.device, (int64_t) slots, (int64_t) t.expert_bytes, +1);
+@@ -11941,14 +12657,14 @@ static bool startup_table_geom_ok(const table_t & t) {
+ 
+ // P4b: stream `cnt` contiguous full experts from pinned `src_base` (`cnt * t.host_bytes`) into `dst_base`
+ // (`cnt * t.expert_bytes`) on `st`, strictly honoring the 16,384-row hardware SDMA 2D height ceiling.
+-static cudaError_t startup_copy_chunk_async(const table_t & t, char * dst_base, const char * src_base,
+-                                            size_t cnt, cudaStream_t st) {
++static cudaError_t startup_copy_chunk_async(const table_t & t, char * dst_base, size_t dst_stride,
++                                            const char * src_base, size_t cnt, cudaStream_t st) {
+     if (t.n_slices > 0) {
+         for (size_t k = 0; k < cnt; k++) {
+             expert_src_t esrc;
+             esrc.base = src_base + k * t.host_bytes;
+             esrc.kind = cudaMemcpyHostToDevice;
+-            const cudaError_t err = copy_slot_from_src(t, dst_base + k * t.expert_bytes, esrc, st);
++            const cudaError_t err = copy_slot_from_src(t, dst_base + k * dst_stride, esrc, st);
+             if (err != cudaSuccess) { return err; }
+         }
+         return cudaSuccess;
+@@ -11961,7 +12677,7 @@ static cudaError_t startup_copy_chunk_async(const table_t & t, char * dst_base,
+             for (size_t k = 0; k < cnt; k += step) {
+                 const size_t n = step < (cnt - k) ? step : (cnt - k);
+                 const cudaError_t err = cudaMemcpy2DAsync(
+-                    dst_base + k * t.expert_bytes, row_bytes,
++                    dst_base + k * dst_stride, row_bytes,
+                     src_base + k * t.host_bytes + t.src_off, t.host_pitch,
+                     row_bytes, n * rows, cudaMemcpyHostToDevice, st);
+                 if (err != cudaSuccess) { return err; }
+@@ -11970,7 +12686,7 @@ static cudaError_t startup_copy_chunk_async(const table_t & t, char * dst_base,
+         }
+         for (size_t k = 0; k < cnt; k++) {
+             const cudaError_t err = cuda_memcpy_2d_chunked_async(
+-                dst_base + k * t.expert_bytes, row_bytes,
++                dst_base + k * dst_stride, row_bytes,
+                 src_base + k * t.host_bytes + t.src_off, t.host_pitch,
+                 row_bytes, rows, cudaMemcpyHostToDevice, st);
+             if (err != cudaSuccess) { return err; }
+@@ -11978,11 +12694,20 @@ static cudaError_t startup_copy_chunk_async(const table_t & t, char * dst_base,
+         return cudaSuccess;
+     }
+     if (t.src_off == 0 && t.expert_bytes == t.host_bytes) {
+-        return cudaMemcpyAsync(dst_base, src_base, cnt * t.expert_bytes, cudaMemcpyHostToDevice, st);
++        if (dst_stride == t.expert_bytes) {
++            return cudaMemcpyAsync(dst_base, src_base, cnt * t.expert_bytes, cudaMemcpyHostToDevice, st);
++        }
++        // paired bundle: source experts are contiguous, destination slots are strided by slot_stride
++        return cudaMemcpy2DAsync(dst_base, dst_stride, src_base, t.host_bytes,
++                                 t.expert_bytes, cnt, cudaMemcpyHostToDevice, st);
+     }
+-    return cuda_memcpy_2d_chunked_async(
+-        dst_base, t.expert_bytes, src_base + t.src_off, t.host_bytes,
+-        t.expert_bytes, cnt, cudaMemcpyHostToDevice, st);
++    for (size_t k = 0; k < cnt; k++) {
++        const cudaError_t err = cuda_memcpy_2d_chunked_async(
++            dst_base + k * dst_stride, t.expert_bytes, src_base + k * t.host_bytes + t.src_off, t.host_bytes,
++            t.expert_bytes, 1, cudaMemcpyHostToDevice, st);
++        if (err != cudaSuccess) { return err; }
++    }
++    return cudaSuccess;
+ }
+ 
+ // P4b: coalesced qd=8 single-read multi-GPU bulk startup VRAM identity placement.
+@@ -12007,7 +12732,7 @@ static void startup_fill_deferred_identities_locked() {
+         if (t.slots == t.n_experts && !t.identity) { t.identity_declined = true; }
+         apply_heat_seed_locked(t);
+         apply_prefill_seed_locked(t);
+-        pool_rerank_from_heat_locked(t);
++        bundle_pool_rerank_if_ready_locked(t);
+     };
+ 
+     struct host_group_t {
+@@ -12292,8 +13017,8 @@ static void startup_fill_deferred_identities_locked() {
+                             if (!table_ok[(size_t) idx]) { continue; }
+                             table_t & t = g_tables[(size_t) idx];
+                             device_guard dg(t.device);
+-                            char * const dst_ptr = (char *) t.arena + (size_t) ck.e0 * t.expert_bytes;
+-                            if (startup_copy_chunk_async(t, dst_ptr, src_base, (size_t) ck.cnt, dev_stream[t.device]) != cudaSuccess) {
++                            char * const dst_ptr = table_slot_ptr(t, ck.e0);
++                            if (startup_copy_chunk_async(t, dst_ptr, table_slot_stride(t), src_base, (size_t) ck.cnt, dev_stream[t.device]) != cudaSuccess) {
+                                 (void) cudaGetLastError();
+                                 table_ok[(size_t) idx] = 0;
+                             } else {
+@@ -12476,6 +13201,24 @@ static void pool_post_sizing_overflow_locked() {
+     }
+ }
+ 
++// expert-bundles Stage 4: order ids for allocation so every paired bundle's owner (leader) table is
++// allocated before its siblings -- the owner allocates the shared paired arena and the siblings join it.
++static void bundle_order_ids_for_alloc(std::vector<int> & ids) {
++    std::stable_sort(ids.begin(), ids.end(), [](int a, int b) {
++        const table_t & ta = g_tables[(size_t) a];
++        const table_t & tb = g_tables[(size_t) b];
++        if (ta.expert_bytes != tb.expert_bytes) {
++            return ta.expert_bytes > tb.expert_bytes;
++        }
++        const bool sa = table_slot_paired(ta) && !ta.slot_owner;
++        const bool sb = table_slot_paired(tb) && !tb.slot_owner;
++        if (sa != sb) {
++            return !sa;   // owners before their siblings
++        }
++        return false;
++    });
++}
++
+ void alloc_all_locked() {
+     g_write_seq++;
+     if (g_sized) {
+@@ -13294,10 +14037,8 @@ void alloc_all_locked() {
+         for (int layer : layer_order) {
+             std::vector<int> &ids   = by_layer[layer];
+             // largest expert slice first: a big table needs one contiguous block, and it gets the best
+-            // chance while the layer's own memory is still free
+-            std::stable_sort(ids.begin(), ids.end(), [](int a, int b) {
+-                return g_tables[a].expert_bytes > g_tables[b].expert_bytes;
+-            });
++            // chance while the layer's own memory is still free; paired bundle owners before siblings
++            bundle_order_ids_for_alloc(ids);
+             int target = (layer >= 0 && layer < 512 && layer_slots[layer] >= 0) ? layer_slots[layer] : 0;
+             const int requested = target;
+             for (int attempt = 0; attempt < 8; ++attempt) {
+@@ -14770,6 +15511,68 @@ static void moe_cache_sync_devices_locked() {
+ }
+ 
+ static void stand_down_table_locked(table_t & t, int idx) {
++    if (table_slot_paired(t)) {
++        const bundle_t & b = g_bundles[(size_t) t.bundle_id];
++        table_t & ldr = g_tables[(size_t) b.tables[0]];
++        const int    old_device   = ldr.arena != nullptr ? ldr.device : t.device;
++        const size_t old_reserved = ldr.arena != nullptr ? ldr.arena_reserved : t.arena_reserved;
++        const int    old_slots    = ldr.arena != nullptr ? ldr.slots : t.slots;
++        void * const old_arena    = ldr.arena != nullptr ? ldr.arena : t.arena;
++        const bool   old_gtt      = ldr.arena != nullptr ? ldr.arena_in_gtt : t.arena_in_gtt;
++        if (old_device >= 0) {
++            moe_cache_sync_devices_locked();
++            if (old_arena != nullptr) {
++                prefill_l1_materialize_arena_locked(old_device, old_arena, nullptr, /*sync_after=*/true);
++            }
++        }
++        for (int id : b.tables) {
++            table_t & u = g_tables[(size_t) id];
++            const int    ud        = u.device;
++            const int    us        = u.slots;
++            void * const uremap    = u.remap_dev;
++            u.arena          = nullptr;
++            u.arena_reserved = 0;
++            u.arena_in_gtt   = false;
++            u.remap_dev      = nullptr;
++            u.remap_cap      = 0;
++            free_heat_dev_locked(u);
++            u.remap_n_used  = 0;
++            u.remap_n_tok   = 0;
++            u.remap_prefill = false;
++            u.slots         = 0;
++            u.slot_dirty    = true;
++            u.slot_expert.clear();
++            u.expert_slot.clear();
++            pool_sink_on_table_standdown_locked(u);
++            arena_bytes_delta(ud, (int64_t) us, (int64_t) u.expert_bytes, -1);
++            if (ud >= 0) {
++                pool_sink_on_table_standdown_locked(u, /*synced=*/true);
++                device_guard dg(ud);
++                ggml_cuda_graph_mem_freed(ud);
++                if (uremap != nullptr) {
++                    (void) cudaFree(uremap);
++                }
++                (void) cudaGetLastError();
++            }
++        }
++        if (old_arena != nullptr && old_device >= 0) {
++            device_guard dg(old_device);
++            table_t free_view = ldr;
++            free_view.arena_in_gtt = old_gtt;
++            free_arena_backing(old_device, old_arena, old_reserved, old_slots, free_view);
++        }
++        for (int id : b.tables) {
++            for (auto it = g_alias_to_id.begin(); it != g_alias_to_id.end(); ) {
++                if (it->second == id && it->first != g_tables[(size_t) id].taken_cpy) {
++                    it = g_alias_to_id.erase(it);
++                } else {
++                    ++it;
++                }
++            }
++        }
++        (void) idx;
++        return;
++    }
+     const int    old_device   = t.device;
+     const int    old_slots    = t.slots;
+     const size_t old_reserved = t.arena_reserved;
+@@ -14922,6 +15725,17 @@ bool moe_cache_shrink_arena(size_t need_bytes) {
+             break;
+         }
+         table_t & t = g_tables[i];
++        if (table_slot_paired(t)) {
++            if (t.arena == nullptr || t.slots <= 0) {
++                continue;
++            }
++            const size_t bslots = (size_t) t.slots * table_slot_stride(t);
++            const int    n_sib  = (int) g_bundles[(size_t) t.bundle_id].tables.size();
++            stand_down_table_locked(t, i);
++            freed += bslots;
++            n_freed += (size_t) n_sib;
++            continue;
++        }
+         device_guard dg(t.device);
+         // A slab-backed arena must go back through the slab's free list, never `cudaFree`: the slab is a
+         // single VMM mapping, and a `cudaFree` of a range inside it can unmap/corrupt the whole slab.
+@@ -14980,6 +15794,39 @@ bool moe_cache_release_arena() {
+     moe_cache_sync_devices_locked();
+     prefill_l1_materialize_arena_locked(-1, nullptr, nullptr, /*sync_after=*/true);
+     for (table_t & t : g_tables) {
++        if (t.arena != nullptr && t.device >= 0 && table_slot_paired(t)) {
++            device_guard dg(t.device);
++            const size_t bslots = (size_t) t.slots * table_slot_stride(t);
++            if (t.arena_reserved != 0) {
++                free_arena_backing(t.device, t.arena, t.arena_reserved, t.slots, t);
++                t.arena_reserved = 0;
++            } else if (cudaFree(t.arena) == cudaSuccess) {
++                ggml_cuda_graph_mem_freed(t.device);
++            } else {
++                (void) cudaGetLastError();
++            }
++            freed_b += bslots;
++            const bundle_t & b = g_bundles[(size_t) t.bundle_id];
++            for (int id : b.tables) {
++                table_t & u = g_tables[(size_t) id];
++                if (u.device >= 0 && u.slots > 0) {
++                    arena_bytes_delta(u.device, (int64_t) u.slots, (int64_t) u.expert_bytes, -1);
++                }
++                u.arena             = nullptr;
++                u.arena_reserved    = 0;
++                u.arena_in_gtt      = false;
++                u.slots             = 0;
++                u.identity          = false;
++                u.identity_declined = false;
++                u.identity_pending  = false;
++                g_pool_overflow_all_mirrored = false;
++                u.slot_expert.clear();
++                u.expert_slot.clear();
++                pool_sink_on_table_standdown_locked(u, /*synced=*/true);
++                u.slot_dirty = true;
++            }
++            continue;
++        }
+         if (t.arena != nullptr && t.device >= 0) {
+             device_guard dg(t.device);
+             if (t.arena_reserved != 0) {
+@@ -15515,6 +16362,12 @@ void moe_cache_forget_all(int device) {
+         g_bundle_host_span_requests    = 0;
+         g_bundle_host_span_slices      = 0;
+         g_bundle_host_span_bytes       = 0;
++        g_bundle_vram_pairs            = 0;
++        g_bundle_vram_slots            = 0;
++        g_bundle_vram_fills            = 0;
++        g_bundle_vram_evictions        = 0;
++        g_bundle_vram_sink_demotes     = 0;
++        g_bundle_vram_sink_bytes       = 0;
+     }
+     for (auto it = g_dr_key_to_id.begin(); it != g_dr_key_to_id.end(); ) {
+         const int nid = (it->second >= 0 && (size_t) it->second < new_id.size()) ? new_id[(size_t) it->second] : -1;
+@@ -15688,9 +16541,7 @@ static bool table_has_fill_source_locked(const table_t & t) {
+ static int moe_cache_rearm_layer_locked(int layer, std::vector<int> & ids, int want) {
+     // largest expert slice first: a big table needs one contiguous block, and it gets the best chance
+     // while the layer's own memory is still free
+-    std::stable_sort(ids.begin(), ids.end(), [](int a, int b) {
+-        return g_tables[a].expert_bytes > g_tables[b].expert_bytes;
+-    });
++    bundle_order_ids_for_alloc(ids);
+     // Undo every table's current allocation so the next attempt starts from a clean arena.  A table that is
+     // already at 0 slots owns no backing (a stand-down hands the range back and clears the pointer), so it is
+     // left alone and `alloc_table_locked` re-allocates it from the slab's free list on this attempt.
+@@ -16138,9 +16989,7 @@ bool moe_cache_bimodal_enter() {
+         }
+         const std::vector<int> & ids = by_layer[c.layer];
+         std::vector<int> alloc_ids = ids;
+-        std::stable_sort(alloc_ids.begin(), alloc_ids.end(), [](int a, int b) {
+-            return g_tables[a].expert_bytes > g_tables[b].expert_bytes;
+-        });
++        bundle_order_ids_for_alloc(alloc_ids);
+         bool ok = true;
+         for (int i : alloc_ids) {
+             table_t & t = g_tables[i];
+@@ -16793,6 +17642,42 @@ size_t moe_cache_evict_slab_range(int device, void * lo, void * hi) {
+         if (t.arena == nullptr || t.device != device || t.arena_reserved == 0) {
+             continue;
+         }
++        if (table_slot_paired(t)) {
++            const uintptr_t a = (uintptr_t) t.arena;
++            const size_t bytes0 = unit > 0 ? unit * ((t.arena_reserved + unit - 1) / unit) : t.arena_reserved;
++            const uintptr_t e = a + bytes0;
++            if (a >= a_hi || e <= a_lo) {
++                continue;
++            }
++            prefill_l1_materialize_arena_locked(device, t.arena, nullptr, /*sync_after=*/true);
++            table_t free_view = t;
++            free_arena_backing(device, t.arena, t.arena_reserved, t.slots, free_view);
++            freed += bytes0;
++            const bundle_t & b = g_bundles[(size_t) t.bundle_id];
++            for (int id : b.tables) {
++                table_t & u = g_tables[(size_t) id];
++                arena_bytes_delta(device, (int64_t) u.slots, (int64_t) u.expert_bytes, -1);
++                u.arena             = nullptr;
++                u.arena_reserved    = 0;
++                u.arena_in_gtt      = false;
++                u.slots             = 0;
++                u.identity          = false;
++                u.identity_declined = false;
++                u.identity_pending  = false;
++                g_pool_overflow_all_mirrored = false;
++                u.remap_n_used      = 0;
++                u.slot_dirty        = true;
++                u.slot_expert.clear();
++                u.expert_slot.clear();
++                pool_sink_on_table_standdown_locked(u, /*synced=*/true);
++                u.allocated         = true;
++                n_down++;
++                if (u.layer >= 0 && u.layer < 512) {
++                    g_diag_standdown[(size_t) u.layer]++;
++                }
++            }
++            continue;
++        }
+         const size_t bytes = unit > 0 ? unit * ((t.arena_reserved + unit - 1) / unit) : t.arena_reserved;
+         const uintptr_t a  = (uintptr_t) t.arena;
+         const uintptr_t e  = a + bytes;
+@@ -17014,7 +17899,7 @@ void moe_cache_validate(const char * where) {
+         int n_nonfinite = 0, n_zero = 0;
+         for (int i = 0; i < t.slots; i++) {
+             uint16_t h = 0;
+-            const void * p = (const char *) t.arena + (size_t) i * t.expert_bytes;
++            const void * p = table_slot_ptr(t, i);
+             if (cudaMemcpy(&h, p, sizeof(h), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                 (void) cudaGetLastError();
+                 break;
+@@ -17058,7 +17943,7 @@ void moe_cache_validate(const char * where) {
+             if (e < 0 || e >= t.n_experts) {
+                 continue;
+             }
+-            const char * slotp = (const char *) t.arena + (size_t) s * t.expert_bytes;
++            const char * slotp = table_slot_ptr(t, s);
+             if (cudaMemcpy(buf.data(), slotp, cmp_bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                 (void) cudaGetLastError();
+                 break;
+@@ -17462,7 +18347,7 @@ moe_cache_alias moe_cache_alias_get(int table, int expert) {
+     table_t & t = g_tables[table];
+     const auto it = t.expert_slot.find(expert);
+     if (it != t.expert_slot.end()) {
+-        return { (char *) t.arena + (size_t) it->second * t.expert_bytes, true };
++        return { table_slot_ptr(t, it->second), true };
+     }
+     if (t.host != nullptr && expert >= 0 && expert < t.n_experts && t.host_pitch == 0 && t.n_slices == 0 &&
+         !table_master_pageable(t)) {
+@@ -18034,7 +18919,8 @@ bool moe_cache_upload_pageable(void * dst, const void * src_host, size_t size, v
+                                           (cudaStream_t) stream);
+                     if (err == cudaSuccess) {
+                         moe_cache_stage_kernel<<<n_exp, 256, 0, (cudaStream_t) stream>>>(
+-                            (char *) dst, (const char *) t.arena, nullptr, t.gprs_dev + e_first, t.slots,
++                            (char *) dst, table_slot_base(t), (int64_t) table_slot_stride(t), nullptr,
++                            t.gprs_dev + e_first, t.slots,
+                             (int64_t) t.expert_bytes, (int64_t) t.host_bytes, 0,
+                             0, 0, 0, 0,
+                             pool_dev_ok ? (const char *) pool->base_dev + pool_table_off(*pool, t) : nullptr,
+@@ -19523,6 +20409,7 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
+     int32_t *      gprs_dev    = nullptr;
+     int            gprs_slots  = 0;
+     const char *   garena      = nullptr;
++    int64_t        garena_stride = 0;
+     const char *   gpool_dev   = nullptr;
+     int64_t        gpool_stride = 0;
+     int            skip_miss   = 0;
+@@ -19709,7 +20596,8 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
+         }
+         gprs_dev     = t.gprs_dev;
+         gprs_slots   = t.slots;
+-        garena       = (const char *) t.arena;
++        garena       = table_slot_base(t);
++        garena_stride = (int64_t) table_slot_stride(t);
+         gpool_dev    = (const char *) gpool->base_dev + pool_table_off(*gpool, t);
+         gpool_stride = (int64_t) gpool->host_bytes;
+         skip_miss    = 1;
+@@ -19745,7 +20633,7 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
+         (char *) weight_cpy->data, (const char *) weight->data,
+         (const int32_t *) ids->data, ids->nb[0], ids->nb[1], (int) n_used, (int) n_tok, n_experts, n_split,
+         (int64_t) expert_bytes, (int64_t) host_bytes, (int64_t) slice_off, (int64_t) host_pitch, split_axis,
+-        garena, gprs_dev, gprs_slots, gpool_dev, gpool_stride, skip_miss, skip_arena, used_mask,
++        garena, garena_stride, gprs_dev, gprs_slots, gpool_dev, gpool_stride, skip_miss, skip_arena, used_mask,
+         (unsigned long long *) ctr);
+     if (cudaGetLastError() != cudaSuccess) {
+         (void) cudaGetLastError();
+@@ -20189,7 +21077,8 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
+                                     return false;
+                                 }
+                                 moe_cache_stage_kernel<<<ne, 256, 0, (cudaStream_t) copy_stream>>>(
+-                                    (char *) dst, (const char *) t.arena, (const char *) t.host_dev, t.prs_dev,
++                                    (char *) dst, table_slot_base(t), (int64_t) table_slot_stride(t),
++                                    (const char *) t.host_dev, t.prs_dev,
+                                     t.slots, (int64_t) t.expert_bytes, (int64_t) t.host_bytes, 0,
+                                     0, 0, 0, 0, nullptr, 0, /*skip_miss*/ 1);
+                                 if (cudaGetLastError() != cudaSuccess) {
+@@ -20304,7 +21193,7 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
+                     const auto hit = t.expert_slot.find(e);
+                     if (hit != t.expert_slot.end() && hit->second >= 0 && hit->second < t.slots) {
+                         if (!zc_l1) {
+-                            err = cudaMemcpyAsync(d, (const char *) t.arena + (size_t) hit->second * t.expert_bytes,
++                            err = cudaMemcpyAsync(d, table_slot_ptr(t, hit->second),
+                                                   t.expert_bytes, cudaMemcpyDeviceToDevice,
+                                                   (cudaStream_t) copy_stream);
+                         }
+@@ -20344,7 +21233,8 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
+             // The copies above are on `copy_stream`, so this kernel is ordered after every miss fill.
+             if (batch && t.n_experts > 0 && (!zc_l1 || n_pool_slots > 0)) {
+                 moe_cache_stage_kernel<<<t.n_experts, 256, 0, (cudaStream_t) copy_stream>>>(
+-                    (char *) dst, (const char *) (zc_l1 ? nullptr : t.arena), (const char *) t.host_dev, t.prs_dev, t.slots,
++                    (char *) dst, zc_l1 ? nullptr : table_slot_base(t), (int64_t) table_slot_stride(t),
++                    (const char *) t.host_dev, t.prs_dev, t.slots,
+                     (int64_t) t.expert_bytes, (int64_t) t.host_bytes, (int64_t) t.src_off,
+                     rows, row_bytes, (int64_t) t.host_pitch, do2d ? 1 : 0,
+                     pool_dev_ok && pool != nullptr ? (const char *) pool->base_dev + pool_table_off(*pool, t) : nullptr,
+@@ -20431,7 +21321,8 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
+         bool launch_ok = true;
+         if (!zc_l1 || resident < (int64_t) t.n_experts) {
+             moe_cache_stage_kernel<<<t.n_experts, 256, 0, (cudaStream_t) copy_stream>>>(
+-                (char *) dst, (const char *) (zc_l1 ? nullptr : t.arena), (const char *) t.host_dev, t.prs_dev, t.slots,
++                (char *) dst, zc_l1 ? nullptr : table_slot_base(t), (int64_t) table_slot_stride(t),
++                (const char *) t.host_dev, t.prs_dev, t.slots,
+                 (int64_t) t.expert_bytes, (int64_t) t.host_bytes, (int64_t) t.src_off,
+                 rows, row_bytes, (int64_t) t.host_pitch, do2d ? 1 : 0, nullptr, 0, /*skip_miss*/ 0);
+             launch_ok = cudaGetLastError() == cudaSuccess;
+@@ -21325,13 +22216,13 @@ bool moe_cache_get_prefill_l1(const struct ggml_tensor * weight_cpy, int device,
+         }
+         if (e.arena == nullptr || e.prs_dev == nullptr || e.slots <= 0 ||
+             e.n_experts != (int) weight_cpy->ne[2] ||
+-            e.expert_bytes != (size_t) weight_cpy->nb[2]) {
++            (e.slot_stride ? e.slot_stride : e.expert_bytes) != (size_t) weight_cpy->nb[2]) {
+             return false;
+         }
+         if (arena_out != nullptr)         { *arena_out         = e.arena; }
+         if (prs_dev_out != nullptr)       { *prs_dev_out       = e.prs_dev; }
+         if (prs_slots_out != nullptr)     { *prs_slots_out     = e.slots; }
+-        if (expert_stride_out != nullptr) { *expert_stride_out = e.expert_bytes; }
++        if (expert_stride_out != nullptr) { *expert_stride_out = e.slot_stride ? e.slot_stride : e.expert_bytes; }
+         if (count_hit) {
+             g_stage_l1_zc_hits++;
+         }
+@@ -21597,7 +22488,8 @@ static bool moe_cache_stage_used_table(const ggml_tensor * weight, const ggml_te
+             }
+             if (err == cudaSuccess) {
+                 moe_cache_stage_kernel<<<n_experts, 256, 0, st>>>(
+-                    dst, (arena_ok && !zc_l1) ? (const char *) t.arena : nullptr, nullptr, t.gprs_dev,
++                    dst, (arena_ok && !zc_l1) ? table_slot_base(t) : nullptr, (int64_t) table_slot_stride(t),
++                    nullptr, t.gprs_dev,
+                     arena_ok ? t.slots : 0, (int64_t) t.expert_bytes, (int64_t) t.host_bytes,
+                     (int64_t) t.src_off, (int64_t) geom.rows, (int64_t) geom.row_bytes,
+                     (int64_t) t.host_pitch, geom.do2d ? 1 : 0,
+@@ -21622,7 +22514,7 @@ static bool moe_cache_stage_used_table(const ggml_tensor * weight, const ggml_te
+                 char * d = dst + (size_t) e * t.expert_bytes;
+                 if (v >= 0 && arena_ok && v < t.slots) {
+                     if (!zc_l1) {
+-                        err = cudaMemcpyAsync(d, (const char *) t.arena + (size_t) v * t.expert_bytes,
++                        err = cudaMemcpyAsync(d, table_slot_ptr(t, v),
+                                               t.expert_bytes, cudaMemcpyDeviceToDevice, st);
+                     }
+                 } else if (v <= -2 && pool_dev_ok) {
+@@ -21876,7 +22768,7 @@ bool moe_cache_prefill_stream(const ggml_tensor * weight, const ggml_tensor * we
+             continue;
+         }
+         if (map[(size_t) e] >= 0) {
+-            err = cudaMemcpyAsync(d, (const char *) t.arena + (size_t) map[(size_t) e] * t.expert_bytes,
++            err = cudaMemcpyAsync(d, table_slot_ptr(t, map[(size_t) e]),
+                                   t.expert_bytes, cudaMemcpyDeviceToDevice, st);
+             if (err == cudaSuccess) {
+                 arena_b += (int64_t) t.expert_bytes;
+@@ -21978,6 +22870,9 @@ static bool pf_in_place_locked(table_t & t, int table, const ggml_tensor * weigh
+     if (t.identity) {
+         return decline("an identity table is already served in place at any width by the identity branch");
+     }
++    if (table_slot_paired(t)) {
++        return decline("a bundle-paired VRAM arena keeps the per-table GTT prefill-in-place path on fallback");
++    }
+     if (t.n_slices != 0 || t.host_pitch != 0 || t.src_off != 0 || t.host_bytes != t.expert_bytes ||
+         !table_master_pageable(t) || !t.src_known || t.src_path.empty()) {
+         return decline("this table has no single contiguous file run per expert (fused / sliced geometry)");
+@@ -22124,7 +23019,7 @@ static bool pf_in_place_locked(table_t & t, int table, const ggml_tensor * weigh
+                    adm[i + (size_t) n].slot == adm[i].slot + n && n < g_pool_stage_span_n) {
+                 n++;
+             }
+-            wins.push_back({ adm[i].e, n, (char *) t.arena + (size_t) adm[i].slot * t.expert_bytes });
++            wins.push_back({ adm[i].e, n, table_slot_ptr(t, adm[i].slot) });
+             i += (size_t) n;
+         }
+         const auto roll_back = [&]() {
+@@ -22232,7 +23127,7 @@ static bool pf_in_place_locked(table_t & t, int table, const ggml_tensor * weigh
+             if (s < 0 || s + 1 >= t.slots || t.slot_expert[(size_t) s + 1] >= 0) {
+                 continue;
+             }
+-            if (cudaMemsetAsync((char *) t.arena + (size_t) (s + 1) * t.expert_bytes, 0, (size_t) head_pad,
++            if (cudaMemsetAsync(table_slot_ptr(t, s + 1), 0, (size_t) head_pad,
+                                 st) != cudaSuccess) {
+                 (void) cudaGetLastError();
+                 g_pfip_fail++;
+@@ -23907,7 +24802,9 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
+     // fixes the value, and the protection makes the success/failure of this hook CONSTANT per table
+     // (true whenever `slots >= used.size()`), which is what a CUDA graph replay needs - a decision that
+     // flips per token cannot be baked into one captured graph.
+-    decay_call_locked(t, n_used);
++    if (!table_slot_paired(t) || t.slot_owner) {
++        decay_call_locked(t, n_used);
++    }
+ 
+     // Phase 1 CPU-miss pool partition (MOE_CPU_MISS_POOL): when active on this overflow table, split
+     // non-L1 misses between CPU SIMD execution (skipping Pass 1 PCIe H2D fills) and existing L2/PCIe.
+@@ -24487,26 +25384,32 @@ static bool devremap_prep_locked(table_t & t, void * stream) {
+                 }
+             }
+         }
+-        decay_call_locked(t, lag_nused);
+-        const int32_t * acc_data = t.dr_lag_host;
+-        int             acc_n    = n;
+-        if (g_decode_dedup) {
+-            moe_cache_dedup_ids(t.dr_lag_host, n, t.n_experts, t.dedup_seen, t.dedup_gen, t.dedup_used);
+-            g_dedup_raw  += (int64_t) n;
+-            g_dedup_uniq += (int64_t) t.dedup_used.size();
+-            acc_data = t.dedup_used.data();
+-            acc_n    = (int) t.dedup_used.size();
+-        }
+-        for (int i = 0; i < acc_n; i++) {
+-            bool cold = false;
+-            (void) access_locked(t, acc_data[i], stream, acc_data, acc_n, &cold);
++        // expert-bundles Stage 4: a paired bundle has ONE shared residency/LRU policy, driven by the leader
++        // table's prep; a sibling's lag routing is the same routing, so it only refreshes its own heat tally
++        // and map upload (below), never a second policy step.
++        const bool policy_owner = !table_slot_paired(t) || t.slot_owner;
++        if (policy_owner) {
++            decay_call_locked(t, lag_nused);
++            const int32_t * acc_data = t.dr_lag_host;
++            int             acc_n    = n;
++            if (g_decode_dedup) {
++                moe_cache_dedup_ids(t.dr_lag_host, n, t.n_experts, t.dedup_seen, t.dedup_gen, t.dedup_used);
++                g_dedup_raw  += (int64_t) n;
++                g_dedup_uniq += (int64_t) t.dedup_used.size();
++                acc_data = t.dedup_used.data();
++                acc_n    = (int) t.dedup_used.size();
++            }
++            for (int i = 0; i < acc_n; i++) {
++                bool cold = false;
++                (void) access_locked(t, acc_data[i], stream, acc_data, acc_n, &cold);
++            }
+         }
+         if (t.fill_failed || t.arena == nullptr || t.slots <= 0) {
+             return false;
+         }
+         // W3-2 telemetry: the lag routing is token-major (`lag_nused` ids per token); count it only after the
+         // table survived the policy check above.
+-        if (lag_nused > 0 && (n % lag_nused) == 0) {
++        if (policy_owner && lag_nused > 0 && (n % lag_nused) == 0) {
+             decode_tok_note_locked(t, n / lag_nused);
+         }
+     }
+@@ -24673,7 +25576,9 @@ static void devremap_submirror_repair_batch(std::unique_lock<std::mutex> & lock,
+                 if (u.heat_dec[(size_t) e] != 0xffffffffu) { u.heat_dec[(size_t) e]++; g_heat_dirty = true; }
+             }
+         }
+-        decay_call_locked(u, n_used);
++        if (!table_slot_paired(u) || u.slot_owner) {
++            decay_call_locked(u, n_used);
++        }
+         if (u.cpu_ids_dev != nullptr && moe_cpu_pool_device_active(u.device)) {
+             cpu_used[j] = cpu_pool_partition_table_locked(
+                     u, lag_snap[j].data(), n_used, n_tok, stream, cpu_plan[j], &cpu_n_miss[j]);
+@@ -24981,6 +25886,18 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
+     }
+     device_guard       dg(t.device);
+     const cudaStream_t s = (cudaStream_t) stream;
++    // expert-bundles Stage 4: if the caller's table is a paired bundle sibling, run the bundle leader's
++    // prep FIRST so the shared residency/LRU policy and map updates are settled before the sibling builds
++    // its own (identical) device map for this launch.
++    if (table_slot_paired(t) && !t.slot_owner) {
++        const int lid = table_bundle_leader_id(t);
++        if (lid >= 0 && lid < (int) g_tables.size() && lid != id) {
++            table_t & ldr = g_tables[(size_t) lid];
++            if (!devremap_prep_locked(ldr, stream)) {
++                return decline();
++            }
++        }
++    }
+     if (!devremap_prep_locked(t, stream)) {
+         return decline();
+     }
+@@ -25273,7 +26190,7 @@ bool moe_cache_get_cold(const void * arena, void ** cold_base, int64_t * n_res,
+     }
+     std::lock_guard<std::mutex> lock(g_mutex);
+     for (table_t & t : g_tables) {
+-        if (t.arena == arena && t.slots > 0 && t.host_dev == nullptr) {
++        if (t.arena != nullptr && table_slot_base(t) == arena && t.slots > 0 && t.host_dev == nullptr) {
+             // MOE_HOST_POOL_COLD: a pool-backed table's cold region is the pinned pool, indexed by pool slot.
+             // `pool_cold_geometry_ok` is the SAME predicate the host-side decision uses, and the slice offset
+             // is folded in exactly as the master path does below.
+@@ -25290,7 +26207,8 @@ bool moe_cache_get_cold(const void * arena, void ** cold_base, int64_t * n_res,
+                 return true;
+             }
+         }
+-        if (t.arena != arena || t.slots <= 0 || t.host_dev == nullptr || !t.cold_safe || t.n_slices > 0 || g_gtt_arena) {
++        if (t.arena == nullptr || table_slot_base(t) != arena || t.slots <= 0 || t.host_dev == nullptr ||
++            !t.cold_safe || t.n_slices > 0 || g_gtt_arena) {
+             continue;
+         }
+         // Fold in this device's slice offset so the kernel never needs to know the tensor-split
+@@ -25315,10 +26233,10 @@ bool moe_cache_get_cpu_pool_table(const void * arena, struct moe_cpu_pool_table_
+     }
+     std::lock_guard<std::mutex> lock(g_mutex);
+     for (table_t & t : g_tables) {
+-        if (t.arena != arena || t.slots <= 0) {
++        if (t.arena == nullptr || table_slot_base(t) != arena || t.slots <= 0) {
+             continue;
+         }
+-        out->arena           = t.arena;
++        out->arena           = table_slot_base(t);
+         out->host            = t.host;
+         out->pool_base       = nullptr;
+         out->cpu_ids_dev     = t.cpu_ids_dev;
+@@ -25464,7 +26382,7 @@ static bool moe_cache_get_table_locked(const ggml_tensor * op, const ggml_tensor
+                                        void ** arena, int64_t * n_slots,
+                                        size_t * expert_bytes, void ** remap_dev, int64_t * n_used, int64_t * n_tok,
+                                        bool consume_promise, int * out_table_id = nullptr,
+-                                       bool * out_pass_view = nullptr) {
++                                       bool * out_pass_view = nullptr, size_t * out_slot_stride = nullptr) {
+     if (!g_enabled || weight_cpy == nullptr) {
+         return false;
+     }
+@@ -25494,6 +26412,7 @@ static bool moe_cache_get_table_locked(const ggml_tensor * op, const ggml_tensor
+                 if (arena)        *arena        = tv.pass_view;
+                 if (n_slots)      *n_slots      = tv.n_experts;
+                 if (expert_bytes) *expert_bytes = tv.expert_bytes;
++                if (out_slot_stride) *out_slot_stride = tv.expert_bytes;
+                 if (remap_dev)    *remap_dev    = nullptr;
+                 if (n_used)       *n_used       = 0;
+                 if (n_tok)        *n_tok        = 0;
+@@ -25552,9 +26471,10 @@ static bool moe_cache_get_table_locked(const ggml_tensor * op, const ggml_tensor
+             set_taken_cpy_locked(t, nullptr);   // served: the promise it was made with is honoured
+         }
+         if (out_table_id) *out_table_id = id;
+-        if (arena)        *arena        = t.arena;
++        if (arena)        *arena        = table_slot_base(t);
+         if (n_slots)      *n_slots      = t.slots;
+         if (expert_bytes) *expert_bytes = t.expert_bytes;
++        if (out_slot_stride) *out_slot_stride = table_slot_stride(t);
+         if (remap_dev)    *remap_dev    = nullptr;
+         if (n_used)       *n_used       = 0;
+         if (n_tok)        *n_tok        = 0;
+@@ -25583,9 +26503,10 @@ static bool moe_cache_get_table_locked(const ggml_tensor * op, const ggml_tensor
+         set_taken_cpy_locked(t, nullptr);   // served: the promise it was made with is honoured
+     }
+     if (out_table_id) *out_table_id = id;
+-    if (arena)        *arena        = t.arena;
++    if (arena)        *arena        = table_slot_base(t);
+     if (n_slots)      *n_slots      = t.slots;
+     if (expert_bytes) *expert_bytes = t.expert_bytes;
++    if (out_slot_stride) *out_slot_stride = table_slot_stride(t);
+     if (remap_dev)    *remap_dev    = t.remap_dev;
+     if (n_used)       *n_used       = t.remap_n_used;
+     if (n_tok)        *n_tok        = t.remap_n_tok;
+@@ -25594,13 +26515,14 @@ static bool moe_cache_get_table_locked(const ggml_tensor * op, const ggml_tensor
+ 
+ bool moe_cache_get_table(const ggml_tensor * op, const ggml_tensor * weight_cpy, int device,
+                          void ** arena, int64_t * n_slots,
+-                         size_t * expert_bytes, void ** remap_dev, int64_t * n_used, int64_t * n_tok) {
++                         size_t * expert_bytes, void ** remap_dev, int64_t * n_used, int64_t * n_tok,
++                         size_t * slot_stride) {
+     if (!g_enabled || weight_cpy == nullptr) {
+         return false;
+     }
+     std::lock_guard<std::mutex> lock(g_mutex);
+     return moe_cache_get_table_locked(op, weight_cpy, device, arena, n_slots, expert_bytes, remap_dev, n_used, n_tok,
+-                                      /*consume_promise=*/true);
++                                      /*consume_promise=*/true, nullptr, nullptr, slot_stride);
+ }
+ 
+ // Pageable fallback for `moe_cache_repair_copy` when the pinned tier is unavailable (`g_pinned_off` + empty
+@@ -25782,7 +26704,7 @@ moe_cache_serve_status moe_cache_fusion_serve(const ggml_tensor * op, const ggml
+         int64_t   ns = 0, nu = 0, nt = 0;
+         size_t    eb = 0;
+         std::lock_guard<std::mutex> lock(g_mutex);
+-        if (!moe_cache_get_table_locked(op, w, device, &a, &ns, &eb, &rm, &nu, &nt, /*consume_promise=*/false)) {
++        if (!moe_cache_get_table_locked(op, w, device, &a, &ns, &eb, &rm, &nu, &nt, /*consume_promise=*/false, nullptr, nullptr, nullptr)) {
+             return false;
+         }
+         // The same routing-shape check the per-op consumer applies before it reads a remap.
+@@ -26177,7 +27099,7 @@ bool moe_cache_take_over(const ggml_tensor * weight, const ggml_tensor * weight_
+             fault_mode = g_takeover_fault_mode;
+             if (fault_mode == 1) {
+                 fault_arena = t.arena;
+-                fault_bytes = (size_t) t.slots * t.expert_bytes;
++                fault_bytes = (size_t) t.slots * table_slot_stride(t);
+             } else if (fault_mode == 2) {
+                 // Diagnostic (`MOE_EXPERT_TAKEOVER_FAULT=2|shrink`): stand this table down while its promise
+                 // is live, exercising the B1 (`stand_down_table_locked`) repair path deterministically.
+@@ -26221,10 +27143,11 @@ bool moe_cache_redirect_fused(const ggml_tensor * op, const ggml_tensor * src0,
+     void *    remap = nullptr;
+     int64_t   ns = 0, nu = 0, nt = 0;
+     size_t    eb = 0;
++    size_t    up_slot_stride = 0;
+     int       up_id = -1;
+     bool      up_pv = false;
+     if (!moe_cache_get_table_locked(op, src0, device, &arena, &ns, &eb, &remap, &nu, &nt,
+-                                    /*consume_promise=*/false, &up_id, &up_pv)) {
++                                    /*consume_promise=*/false, &up_id, &up_pv, &up_slot_stride)) {
+         return false;
+     }
+     // Resolve the gate lane first so a shape mismatch is caught before either lane is redirected.
+@@ -26234,12 +27157,13 @@ bool moe_cache_redirect_fused(const ggml_tensor * op, const ggml_tensor * src0,
+     int64_t   gnu = 0, gnt = 0;
+     int       gate_id = -1;
+     bool      gate_pv = false;
++    size_t    gate_slot_stride = 0;
+     if (gate != nullptr) {
+         void *  ga = nullptr;
+         int64_t gs = 0;
+         size_t  geb = 0;
+         gate_ok = moe_cache_get_table_locked(op, gate, device, &ga, &gs, &geb, &gr, &gnu, &gnt,
+-                                             /*consume_promise=*/false, &gate_id, &gate_pv);
++                                             /*consume_promise=*/false, &gate_id, &gate_pv, &gate_slot_stride);
+         if (!gate_ok) {
+             return false;   // never leave one lane redirected and the other reading a stale copy
+         }
+@@ -26298,6 +27222,8 @@ bool moe_cache_redirect_fused(const ggml_tensor * op, const ggml_tensor * src0,
+     }
+     *src0_cpy = *src0;
+     src0_cpy->data   = arena;
++    src0_cpy->nb[2]  = up_slot_stride;
++    src0_cpy->nb[3]  = (size_t) src0_cpy->ne[2] * up_slot_stride;
+     src0_cpy->buffer = nullptr;
+     *ids_cpy = *ids;
+     if (up_has_remap) {
+@@ -26308,6 +27234,8 @@ bool moe_cache_redirect_fused(const ggml_tensor * op, const ggml_tensor * src0,
+     if (gate != nullptr) {
+         *gate_cpy = *gate;
+         gate_cpy->data   = gate_arena;
++        gate_cpy->nb[2]  = gate_slot_stride;
++        gate_cpy->nb[3]  = (size_t) gate_cpy->ne[2] * gate_slot_stride;
+         gate_cpy->buffer = nullptr;
+         if (gate_ids_cpy != nullptr) {
+             *gate_ids_cpy = *ids;
+@@ -27155,6 +28083,8 @@ static void report_locked() {
+                       (unsigned long long) g_bundle_host_span_slices,
+                       (double) g_bundle_host_span_bytes / (1024.0 * 1024.0));
+         if (g_bundle) {
++            int vram_pairs = 0;
++            uint64_t vram_slots = 0;
+             for (const bundle_t & b : g_bundles) {
+                 std::string tables;
+                 for (size_t i = 0; i < b.tables.size(); i++) {
+@@ -27169,11 +28099,28 @@ static void report_locked() {
+                 const char * host_lay = host_pool ? "pool([up|down|gate] record)"
+                                         : b.pool_eligible ? "declined/not-built (per-table fallback)"
+                                         : "per-table fallback (not a pageable host-pool tier)";
++                const bool vram_paired = b.arena_paired && !b.tables.empty() &&
++                                         g_tables[(size_t) b.tables[0]].slots > 0 &&
++                                         g_tables[(size_t) b.tables[0]].arena != nullptr;
++                if (vram_paired) {
++                    vram_pairs++;
++                    vram_slots += (uint64_t) g_tables[(size_t) b.tables[0]].slots;
++                }
+                 GGML_LOG_INFO("%s: expert bundle: layer=%d dev=%d n_experts=%d expert_bytes=%zu host_bytes=%zu "
+-                              "host_stride=%zu host_layout=%s wtype=%s tables=[%s]\n",
++                              "host_stride=%zu host_layout=%s vram_layout=%s wtype=%s tables=[%s]\n",
+                               __func__, b.layer, b.device, b.n_experts, b.expert_bytes, b.host_bytes,
+-                              b.host_stride, host_lay, ggml_type_name(b.wtype), tables.c_str());
+-            }
++                              b.host_stride, host_lay,
++                              vram_paired ? "paired([up|down|gate] slots)" : "per-table fallback",
++                              ggml_type_name(b.wtype), tables.c_str());
++            }
++            GGML_LOG_INFO("%s: expert bundles vram slots: paired_bundles=%d paired_slots=%llu paired_fills=%llu "
++                          "shared_evictions=%llu sink_demotes=%llu sink_MiB=%.1f (paired region = slots * "
++                          "bundle_stride, sibling slice at slot_off inside each slot record)\n",
++                          __func__, vram_pairs, (unsigned long long) vram_slots,
++                          (unsigned long long) g_bundle_vram_fills,
++                          (unsigned long long) g_bundle_vram_evictions,
++                          (unsigned long long) g_bundle_vram_sink_demotes,
++                          (double) g_bundle_vram_sink_bytes / (1024.0 * 1024.0));
+             for (const bundle_decline_t & d : g_bundle_declined) {
+                 GGML_LOG_INFO("%s: expert bundle declined: layer=%d dev=%d role=%s: %s\n",
+                               __func__, d.layer, d.device, d.role.c_str(), d.why.c_str());
+@@ -27414,7 +28361,7 @@ void moe_cache_selftest() {
+         for (int s = 0; s < t.slots; s++) {
+             const int32_t e = t.slot_expert[s];
+             if (e < 0) { continue; }
+-            (void) cudaMemcpy(rd.data(), (char *) t.arena + (size_t) s * expert_bytes, expert_bytes, cudaMemcpyDeviceToHost);
++            (void) cudaMemcpy(rd.data(), table_slot_ptr(t, s), expert_bytes, cudaMemcpyDeviceToHost);
+             if (memcmp(rd.data(), host.data() + (size_t) e * expert_bytes, expert_bytes) != 0) {
+                 GGML_LOG_ERROR("%s: FAIL: slot %d expert %d mismatch\n", __func__, s, e);
+                 ok = false;
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.h b/ggml/src/ggml-cuda/moe-expert-cache.h
+index 8ad3b44ef09c44f8d0e64c2a3f674239e5c045f5..d9e67d6deea43ec29fd82ee246544ab266feff0f 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.h
++++ b/ggml/src/ggml-cuda/moe-expert-cache.h
+@@ -484,7 +484,8 @@ bool moe_cache_prefill_stream(const struct ggml_tensor * weight, const struct gg
+ // cache-managed (caller uses the normal path).
+ bool moe_cache_get_table(const struct ggml_tensor * op, const struct ggml_tensor * weight_cpy, int device,
+                          void ** arena, int64_t * n_slots,
+-                         size_t * expert_bytes, void ** remap_dev, int64_t * n_used, int64_t * n_tok);
++                         size_t * expert_bytes, void ** remap_dev, int64_t * n_used, int64_t * n_tok,
++                         size_t * slot_stride);
+ 
+ // TODO #388: IN-PLACE consume of a table a transport has STAGED into a ring slot.  `slot` holds this device's
+ // WHOLE slice of the table in the table's own layout (expert `e` at `e * expert_bytes`), so a registered view
+-- 
+2.98.0
+

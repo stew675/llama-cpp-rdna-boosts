@@ -1,0 +1,579 @@
+From 1e7a0e9ba2928146d0c116f80ca6a7c4230cd3b5 Mon Sep 17 00:00:00 2001
+From: Stew Forster <ci@rdna-boosts.invalid>
+Date: Fri, 1 Jan 2027 14:02:33 -0600
+Subject: [PATCH 1/5] expert-bundles Stage 2: conservative sibling bundle
+ registry + shared access wave
+
+Register sibling expert tables (ffn_gate/up/down_exps) of a layer/device when geometry and routed expert count match; exclude fused, split-axis and need_full tables with decline reasons. Default-on campaign switch MOE_EXPERT_BUNDLE=0 restores per-table behaviour.
+
+Extend decode_run_access_waves with a bundle wrapper: row-aware id ordering (rows served descending, stable) on every bundled access, eager-path sibling target expansion guarded to avoid mutating a sibling with a published remap, and bundle-aware sibling joins in moe_cache_remap_dev so the default path batches sibling jobs into one remap kernel / repair wave. Per-table arena, slots and residency maps are unchanged. Add -lv 4 bundle census naming bundled layers/tables, declines, row reorders, remap sibling joins and bundle waves.
+---
+ ggml/src/ggml-cuda/moe-expert-cache.cu | 413 ++++++++++++++++++++++++-
+ ggml/src/ggml-cuda/moe-expert-cache.h  |   4 +
+ 2 files changed, 413 insertions(+), 4 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index c568d02b858976f15a1482da88d9309de383317b..da8984770a4dae41fbfdb1ff36367f4e9208fefe 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -509,6 +509,30 @@ struct table_t {
+     uint32_t *  heat_dev  = nullptr;        // device mirror for the prefill tally (lazy, fail-soft)
+     uint32_t *  heat_dec_dev = nullptr;     // device mirror for the sampled identity DECODE tally (TODO #88)
+     int64_t     heat_dev_cap = 0;           // capacity in elements
++
++    // expert-bundles Stage 2: the conservative sibling bundle this table belongs to (-1 = none).
++    int         bundle_id   = -1;
++};
++
++// expert-bundles Stage 2: a logical routed-expert bundle joined from sibling tables of one layer/device
++// whose routed ID set (gate/up/down) and per-expert geometry match.  This stage only shares the access
++// wave/ordering decision; every table keeps its own arena, slots and residency map.
++struct bundle_t {
++    int         layer        = -1;
++    int         device       = -1;
++    int         n_experts    = 0;
++    size_t      expert_bytes = 0;
++    size_t      host_bytes   = 0;
++    ggml_type   wtype        = GGML_TYPE_COUNT;
++    std::vector<int>         tables;
++    std::vector<std::string> roles;
++};
++
++struct bundle_decline_t {
++    int         layer  = -1;
++    int         device = -1;
++    std::string role;
++    std::string why;
+ };
+ 
+ // TODO #88: the band a heat-driven arena decision ranks by (defined with the heat-map code below).
+@@ -516,6 +540,8 @@ static const std::vector<uint32_t> & heat_rank_vec(const table_t & t);
+ 
+ std::mutex                          g_mutex;
+ std::vector<table_t>                g_tables;
++std::vector<bundle_t>               g_bundles;
++std::vector<bundle_decline_t>       g_bundle_declined;
+ // Stable registration key: (host master weight, device).  It must not be the tensor the op reads
+ // (`weight_cpy`): the graph allocator reuses those pointers across layers, so the consumer alias map
+ // below is re-pointed on every hook call while registration stays fixed.
+@@ -902,6 +928,13 @@ bool    g_arena_sizing      = moe_cache_sizing_default;
+ bool    g_sizing_promote_id = moe_cache_promote_id_default;
+ double  g_sizing_promote_max_loss_pp = moe_cache_promote_max_loss_pp_default;   // percentage points of average prior mass
+ bool    g_decode_dedup      = moe_cache_dedup_default;
++// expert-bundles Stage 2: logical sibling bundles (default ON on the campaign branch; MOE_EXPERT_BUNDLE=0
++// restores the per-table behaviour).  Parsed like the other static kill switches so the ordering against
++// parse_env()'s early cache-disabled returns cannot matter.
++static const bool g_bundle = [] {
++    const char * e = getenv("MOE_EXPERT_BUNDLE");
++    return e == nullptr || e[0] == '\0' || atoi(e) != 0;
++}();
+ bool    g_sizing_applied    = false;
+ bool    g_sizing_identity_mode = false;
+ int     g_sizing_min_s      = 0;
+@@ -2826,6 +2859,141 @@ std::string sem_role(const ggml_tensor * t) {
+     return n;
+ }
+ 
++// ---- expert-bundles Stage 2: conservative logical sibling bundle registry -------------------------------
++//
++// A routed expert is ONE logical unit across a layer's sibling tables (ffn_up_exps + ffn_down_exps, plus
++// ffn_gate_exps where present): the router hands every sibling the same routed ID set.  This stage joins only
++// tables that can share an access decision without touching memory layout: same layer/device, known sibling
++// role, unsplit/unfused, and identical routed geometry.  Anything else declines and keeps the per-table path.
++enum bundle_role_kind_t {
++    BUNDLE_ROLE_NONE = 0,
++    BUNDLE_ROLE_UP,
++    BUNDLE_ROLE_DOWN,
++    BUNDLE_ROLE_GATE,
++};
++
++static bundle_role_kind_t bundle_role_kind(const std::string & sem) {
++    if (sem == "ffn_up_exps.weight"   || sem == "ffn_up_exps")   { return BUNDLE_ROLE_UP;   }
++    if (sem == "ffn_down_exps.weight" || sem == "ffn_down_exps") { return BUNDLE_ROLE_DOWN; }
++    if (sem == "ffn_gate_exps.weight" || sem == "ffn_gate_exps") { return BUNDLE_ROLE_GATE; }
++    return BUNDLE_ROLE_NONE;
++}
++
++// Rebuild the whole bundle registry from `g_tables` (called after registration and after a teardown drops
++// tables).  It is O(tables^2) only on the tiny per-layer group and runs at load / teardown, never per token.
++// Caller holds `g_mutex`.
++static void rebuild_bundles_locked() {
++    for (table_t & t : g_tables) {
++        t.bundle_id = -1;
++    }
++    g_bundles.clear();
++    g_bundle_declined.clear();
++    if (!g_bundle || g_tables.empty()) {
++        return;
++    }
++
++    std::map<std::pair<int, int>, std::vector<int>> groups;
++    for (int i = 0; i < (int) g_tables.size(); i++) {
++        const table_t & t = g_tables[(size_t) i];
++        if (t.layer < 0 || t.device < 0) {
++            continue;
++        }
++        if (bundle_role_kind(t.sem) == BUNDLE_ROLE_NONE) {
++            // Only name routed-expert-looking tensors; dense/shared weights are simply not bundle material.
++            if (t.sem.find("_exps") != std::string::npos) {
++                g_bundle_declined.push_back({ t.layer, t.device, t.sem,
++                    "unsupported sibling role (not ffn_gate/up/down_exps)" });
++            }
++            continue;
++        }
++        if (t.n_slices != 0) {
++            g_bundle_declined.push_back({ t.layer, t.device, t.sem, "fused table (n_slices != 0)" });
++            continue;
++        }
++        if (t.split_axis >= 0 || t.host_pitch != 0 || t.src_off != 0 || t.host_bytes != t.expert_bytes) {
++            g_bundle_declined.push_back({ t.layer, t.device, t.sem,
++                "split-axis table (per-device slice has no bundle-compatible geometry)" });
++            continue;
++        }
++        if (t.n_experts <= 0) {
++            g_bundle_declined.push_back({ t.layer, t.device, t.sem, "invalid n_experts" });
++            continue;
++        }
++        if (t.need_full) {
++            g_bundle_declined.push_back({ t.layer, t.device, t.sem,
++                "need_full table (type pinned to identity/uncached)" });
++            continue;
++        }
++        groups[{ t.layer, t.device }].push_back(i);
++    }
++
++    for (const auto & gk : groups) {
++        const int layer  = gk.first.first;
++        const int device = gk.first.second;
++        // Partition by every geometry field that could make a shared decision unsafe.  Transposed shapes
++        // (up ne0 = hidden, down ne0 = intermediate) are expected, so ne0 is deliberately NOT part of the key.
++        using geom_t = std::tuple<int, size_t, size_t, int, int, int, size_t, size_t>;
++        std::map<geom_t, std::vector<int>> by_geom;
++        for (int id : gk.second) {
++            const table_t & t = g_tables[(size_t) id];
++            by_geom[geom_t{ t.n_experts, t.expert_bytes, t.host_bytes, (int) t.wtype,
++                            t.n_slices, t.split_axis, t.src_off, t.host_pitch }].push_back(id);
++        }
++        for (const auto & sk : by_geom) {
++            const std::vector<int> & ids = sk.second;
++            bool seen_role[4] = { false, false, false, false };
++            bool dup_role = false;
++            for (int id : ids) {
++                const bundle_role_kind_t k = bundle_role_kind(g_tables[(size_t) id].sem);
++                if (k != BUNDLE_ROLE_NONE) {
++                    if (seen_role[(int) k]) {
++                        dup_role = true;
++                    }
++                    seen_role[(int) k] = true;
++                }
++            }
++            if (ids.size() >= 2 && !dup_role) {
++                const table_t & t0 = g_tables[(size_t) ids[0]];
++                bundle_t b;
++                b.layer        = layer;
++                b.device       = device;
++                b.n_experts    = t0.n_experts;
++                b.expert_bytes = t0.expert_bytes;
++                b.host_bytes   = t0.host_bytes;
++                b.wtype        = t0.wtype;
++                for (int id : ids) {
++                    b.tables.push_back(id);
++                    b.roles.push_back(g_tables[(size_t) id].sem);
++                }
++                const int bid = (int) g_bundles.size();
++                g_bundles.push_back(std::move(b));
++                for (int id : ids) {
++                    g_tables[(size_t) id].bundle_id = bid;
++                }
++                continue;
++            }
++            const bool multi_geom = by_geom.size() > 1;
++            for (int id : ids) {
++                const table_t & t = g_tables[(size_t) id];
++                std::string why;
++                if (dup_role) {
++                    why = "duplicate sibling role";
++                } else if (multi_geom) {
++                    char buf[192];
++                    snprintf(buf, sizeof(buf),
++                             "incompatible geometry/n_experts with sibling table(s) "
++                             "(n_experts=%d expert_bytes=%zu host_bytes=%zu wtype=%s)",
++                             t.n_experts, t.expert_bytes, t.host_bytes, ggml_type_name(t.wtype));
++                    why = buf;
++                } else {
++                    why = "no sibling table with the same routed ID set";
++                }
++                g_bundle_declined.push_back({ layer, device, t.sem, why });
++            }
++        }
++    }
++}
++
+ static void halve_counts_locked(table_t & t) {
+     for (auto it = t.count.begin(); it != t.count.end(); ++it) {
+         *it >>= 1;
+@@ -8248,6 +8416,15 @@ static uint64_t g_par_dec_waves   = 0;
+ static uint64_t g_par_dec_experts = 0;
+ static uint64_t g_par_dec_bytes   = 0;
+ static uint64_t g_par_dec_us      = 0;
++// expert-bundles Stage 2 census: logical bundle access activity (non-vacuity for the bundle path).
++static uint64_t g_bundle_sibling_targets   = 0;
++static uint64_t g_bundle_row_order_calls   = 0;
++static uint64_t g_bundle_row_order_reorders= 0;
++static uint64_t g_bundle_serial_accesses   = 0;
++static uint64_t g_bundle_remap_siblings    = 0;
++static uint64_t g_bundle_waves             = 0;
++static uint64_t g_bundle_wave_experts      = 0;
++static uint64_t g_bundle_wave_bytes        = 0;
+ 
+ static bool decode_miss_parallel_enabled() {
+     static const bool on = [] {
+@@ -15049,11 +15226,20 @@ void moe_cache_forget_all(int device) {
+         g_par_dec_experts = 0;
+         g_par_dec_bytes   = 0;
+         g_par_dec_us      = 0;
++        g_bundle_sibling_targets    = 0;
++        g_bundle_row_order_calls    = 0;
++        g_bundle_row_order_reorders = 0;
++        g_bundle_serial_accesses    = 0;
++        g_bundle_remap_siblings     = 0;
++        g_bundle_waves              = 0;
++        g_bundle_wave_experts       = 0;
++        g_bundle_wave_bytes         = 0;
+     }
+     for (auto it = g_dr_key_to_id.begin(); it != g_dr_key_to_id.end(); ) {
+         const int nid = (it->second >= 0 && (size_t) it->second < new_id.size()) ? new_id[(size_t) it->second] : -1;
+         if (nid < 0) { it = g_dr_key_to_id.erase(it); } else { it->second = nid; ++it; }
+     }
++    rebuild_bundles_locked();        // table ids moved / dropped: re-key the logical bundles
+     devremap_batch_clear_locked();   // the pending sibling ids are g_tables indices too
+     // TODO #388: the staged in-place views are keyed by a tensor pointer AND a g_tables index, and the model that
+     // owned both has just gone: drop them wholesale rather than re-indexing (a live view here would name a ring
+@@ -16970,6 +17156,7 @@ int moe_cache_table(const void * src0, int layer, const char * role, int n_exper
+     g_tables.push_back(std::move(t));
+     g_key_to_id.emplace(key, id);
+     g_sem_to_id.emplace(std::make_tuple(layer, sem_role((const ggml_tensor *) src0), device), id);
++    rebuild_bundles_locked();
+     bind_host_dev_locked(g_tables[id]);
+     pool_sink_register_if_exists_locked(g_tables[id]);
+     span_ring_layout_invalidate_locked();
+@@ -22107,12 +22294,162 @@ struct decode_access_target_t {
+     bool            active     = false;
+ };
+ 
++// expert-bundles Stage 2: can a sibling table join a bundle's access wave?  Conservative: same bundle and
++// device, same expert count, a live per-table arena and host source, and no active CPU-pool / identity
++// path of its own (those keep the per-table fallback).
++static bool bundle_sibling_target_ok_locked(const table_t & t, const table_t & u, int device) {
++    if (u.bundle_id < 0 || u.bundle_id != t.bundle_id) {
++        return false;
++    }
++    if (u.device != device || u.n_experts != t.n_experts) {
++        return false;
++    }
++    if (u.identity || u.need_full || u.host == nullptr || u.fill_failed || u.arena == nullptr || u.slots <= 0) {
++        return false;
++    }
++    // Never touch a sibling whose remap/promise for an in-flight pass is already published (a cold id in
++    // that map could be retired by an extra admission).  The sub-mirror path batches siblings explicitly
++    // and rebuilds every job's remap together; this guard keeps the eager-path expansion conservative.
++    if (u.remap_n_used != 0 || u.taken_cpy != nullptr || u.dr_last_ids != nullptr) {
++        return false;
++    }
++    if (u.cpu_ids_dev != nullptr && moe_cpu_pool_device_active(u.device)) {
++        return false;
++    }
++    return true;
++}
++
+ // Run `access_locked` across 1..N tables on `device`, prefetching waves of >= 2 unique disk-backed misses
+ // in parallel (`qd <= 12` default via `MOE_DECODE_MISS_QD`) with `g_mutex` released.  Single-miss (`<= 1`)
+ // and `MOE_DECODE_MISS_PARALLEL=0` take the zero-overhead serial fast path.  Caller holds `lock` (`g_mutex`)
+ // and `device_guard(device)`.
++//
++// expert-bundles Stage 2 wrapper: when a target belongs to a logical sibling bundle, expand the wave to the
++// bundle's other live sibling tables (each still keeps its own arena/slots/residency map) and order each
++// target's ids by rows served (descending, stable) so the highest-value unique experts are fetched first.
++// One `decode_run_access_waves_impl` call means the whole bundle's missing experts share one logical wave /
++// event when the parallel prefetch path fires.  `MOE_EXPERT_BUNDLE=0` bypasses wrappers and expanders.
++static void decode_run_access_waves_impl(std::unique_lock<std::mutex> & lock, int device, void * stream,
++                                         decode_access_target_t * targets, int n_targets);
++
+ static void decode_run_access_waves(std::unique_lock<std::mutex> & lock, int device, void * stream,
+-                                    decode_access_target_t * targets, int n_targets) {
++                                    decode_access_target_t * targets, int n_targets,
++                                    bool allow_bundle_expand) {
++    if (n_targets <= 0) {
++        return;
++    }
++    if (!g_bundle) {
++        decode_run_access_waves_impl(lock, device, stream, targets, n_targets);
++        return;
++    }
++
++    const int n_orig = n_targets;
++    std::vector<decode_access_target_t> expanded;
++    expanded.reserve((size_t) n_targets + 8);
++    for (int k = 0; k < n_targets; k++) {
++        expanded.push_back(targets[k]);
++    }
++
++    // Expand each active target to its bundle's live siblings (deduplicated by table id).  A sibling added
++    // here shares the same routed ids pointer and length: the layer's siblings carry one routed ID set.
++    // Only the eager path requests this; the sub-mirror path batches siblings as explicit jobs before
++    // snapshotting so their remaps are rebuilt together (expansion mid-repair can retire a cold id).
++    for (size_t ei = 0; allow_bundle_expand && ei < expanded.size(); ei++) {
++        const decode_access_target_t cur = expanded[ei];
++        if (!cur.active || cur.table_id < 0 || cur.table_id >= (int) g_tables.size()) {
++            continue;
++        }
++        const table_t & t = g_tables[(size_t) cur.table_id];
++        if (t.bundle_id < 0 || t.bundle_id >= (int) g_bundles.size()) {
++            continue;
++        }
++        const bundle_t & b = g_bundles[(size_t) t.bundle_id];
++        for (int sib : b.tables) {
++            if (sib == cur.table_id || sib < 0 || sib >= (int) g_tables.size()) {
++                continue;
++            }
++            bool already = false;
++            for (const decode_access_target_t & e : expanded) {
++                if (e.table_id == sib) {
++                    already = true;
++                    break;
++                }
++            }
++            if (already) {
++                continue;
++            }
++            table_t & u = g_tables[(size_t) sib];
++            if (!bundle_sibling_target_ok_locked(t, u, device)) {
++                continue;
++            }
++            decode_access_target_t nt;
++            nt.table_id   = sib;
++            nt.table_host = u.host;
++            nt.acc_ids    = cur.acc_ids;
++            nt.acc_n      = cur.acc_n;
++            nt.cursor     = 0;
++            nt.active     = true;
++            expanded.push_back(nt);
++            g_bundle_sibling_targets++;
++        }
++    }
++
++    // Row-aware ordering: stable sort each bundled target's access list by rows served (occurrence count)
++    // descending.  With dedup off the list is token-major (rows served == occurrences); with dedup on every
++    // unique id has count 1, so the order is left untouched.  This reorders fetches/hits only, never the
++    // resident set or bytes.
++    std::vector<std::vector<int32_t>> ordered(expanded.size());
++    for (size_t ei = 0; ei < expanded.size(); ei++) {
++        decode_access_target_t & tg = expanded[ei];
++        if (!tg.active || tg.acc_ids == nullptr || tg.acc_n <= 1) {
++            continue;
++        }
++        const int tid = tg.table_id;
++        if (tid < 0 || tid >= (int) g_tables.size() || g_tables[(size_t) tid].bundle_id < 0) {
++            continue;
++        }
++        const int ne = g_tables[(size_t) tid].n_experts;
++        if (ne <= 0) {
++            continue;
++        }
++        std::vector<int> cnt((size_t) ne, 0);
++        bool any_dup = false;
++        for (int i = 0; i < tg.acc_n; i++) {
++            const int32_t e = tg.acc_ids[i];
++            if (e >= 0 && e < ne) {
++                if (cnt[(size_t) e]++ > 0) {
++                    any_dup = true;
++                }
++            }
++        }
++        if (!any_dup) {
++            continue;   // every id serves one row: ordering cannot change anything
++        }
++        ordered[ei].assign(tg.acc_ids, tg.acc_ids + tg.acc_n);
++        std::stable_sort(ordered[ei].begin(), ordered[ei].end(), [&](int32_t a, int32_t b) {
++            const int ca = (a >= 0 && a < ne) ? cnt[(size_t) a] : 0;
++            const int cb = (b >= 0 && b < ne) ? cnt[(size_t) b] : 0;
++            return ca > cb;
++        });
++        const bool changed = !std::equal(ordered[ei].begin(), ordered[ei].end(), tg.acc_ids);
++        g_bundle_row_order_calls++;
++        if (changed) {
++            g_bundle_row_order_reorders++;
++        }
++        tg.acc_ids = ordered[ei].data();
++    }
++
++    decode_run_access_waves_impl(lock, device, stream, expanded.data(), (int) expanded.size());
++
++    // Propagate the terminal active state back to the caller's original targets (the first n_orig entries
++    // of `expanded` are the originals, in order).
++    for (int k = 0; k < n_orig; k++) {
++        targets[k].active = expanded[(size_t) k].active;
++    }
++}
++
++static void decode_run_access_waves_impl(std::unique_lock<std::mutex> & lock, int device, void * stream,
++                                         decode_access_target_t * targets, int n_targets) {
+     auto run_serial_remaining = [&]() {
+         for (int k = 0; k < n_targets; k++) {
+             if (!targets[k].active || targets[k].cursor >= targets[k].acc_n) {
+@@ -22132,6 +22469,9 @@ static void decode_run_access_waves(std::unique_lock<std::mutex> & lock, int dev
+                 bool cold = false;
+                 (void) access_locked(u, targets[k].acc_ids[targets[k].cursor], stream,
+                                      targets[k].acc_ids, targets[k].acc_n, &cold);
++                if (g_bundle && u.bundle_id >= 0) {
++                    g_bundle_serial_accesses++;
++                }
+                 if (u.fill_failed || u.arena == nullptr || u.slots <= 0) {
+                     targets[k].active = false;
+                     break;
+@@ -22255,6 +22595,7 @@ static void decode_run_access_waves(std::unique_lock<std::mutex> & lock, int dev
+ 
+         std::vector<wave_cand_t> cands;
+         cands.reserve((size_t) wave_cap);
++        int bundle_cands = 0;
+         int end_k = n_targets;
+         int end_i = 0;
+         for (int k = 0; k < n_targets && (int) cands.size() < wave_cap; k++) {
+@@ -22288,6 +22629,9 @@ static void decode_run_access_waves(std::unique_lock<std::mutex> & lock, int dev
+                     continue;
+                 }
+                 cands.push_back({ k, tid, e, i });
++                if (g_bundle && g_tables[(size_t) tid].bundle_id >= 0) {
++                    bundle_cands++;
++                }
+                 if ((int) cands.size() >= wave_cap) {
+                     end_k = k;
+                     end_i = i + 1;
+@@ -22775,6 +23119,11 @@ static void decode_run_access_waves(std::unique_lock<std::mutex> & lock, int dev
+             g_par_dec_experts += (uint64_t) n_ok;
+             g_par_dec_bytes   += (uint64_t) ok_bytes;
+             g_par_dec_us      += (uint64_t) (io_us > 0 ? io_us : 0);
++            if (bundle_cands > 0) {
++                g_bundle_waves++;
++                g_bundle_wave_experts += (uint64_t) n_ok;
++                g_bundle_wave_bytes   += (uint64_t) ok_bytes;
++            }
+         }
+ 
+         for (int k = 0; k < n_targets && k <= end_k; k++) {
+@@ -23266,7 +23615,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
+         target.acc_n      = (int) acc_ids->size();
+         target.cursor     = 0;
+         target.active     = true;
+-        decode_run_access_waves(lock, device, stream, &target, 1);
++        decode_run_access_waves(lock, device, stream, &target, 1, /*allow_bundle_expand=*/true);
+     }
+ 
+     if (g_tables_gen != saved_gen || table < 0 || table >= (int) g_tables.size()) {
+@@ -24013,7 +24362,7 @@ static void devremap_submirror_repair_batch(std::unique_lock<std::mutex> & lock,
+         return;
+     }
+ 
+-    decode_run_access_waves(lock, device, stream, targets, n_jobs);
++    decode_run_access_waves(lock, device, stream, targets, n_jobs, /*allow_bundle_expand=*/false);
+ 
+     if (g_tables_gen != saved_gen) {
+         return;
+@@ -24331,15 +24680,25 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
+     };
+     add_job(t, id);
+     // The layer's other tables on this device read the same routing (gate / up / down): serve them in this launch.
++    // expert-bundles Stage 2: a logical bundle sibling may join from its FIRST call (when its dr_last_ids is
++    // still null) as long as it has not last been driven by a different routing/stream; MOE_EXPERT_BUNDLE=0
++    // keeps the historical same-routing-only join.
+     if (g_devremap_batch && t.layer >= 0) {
++        const int t_bundle = g_bundle ? t.bundle_id : -1;
+         for (int k = 0; k < (int) g_tables.size() && n_jobs < MOE_DEVREMAP_MAX_JOBS; k++) {
+             table_t & u = g_tables[k];
+             const bool u_sub = devremap_submirror_job_locked(u);
++            const bool same_routing = u.dr_last_ids == ids->data && u.dr_last_stream == stream;
++            const bool bundle_join  = t_bundle >= 0 && u.bundle_id == t_bundle &&
++                                      (u.dr_last_ids == nullptr || same_routing);
+             if (k == id || u.layer != t.layer || u.device != device || u.n_experts != t.n_experts ||
+-                u_sub != submirror || u.dr_last_ids != ids->data || u.dr_last_stream != stream ||
++                u_sub != submirror || (!same_routing && !bundle_join) ||
+                 !devremap_ok_locked(u, n_used, n_tok, device)) {
+                 continue;
+             }
++            if (bundle_join && !same_routing) {
++                g_bundle_remap_siblings++;
++            }
+             if (!devremap_prep_locked(u, stream)) {
+                 u.remap_n_used  = 0;
+                 u.remap_prefill = false;
+@@ -26401,6 +26760,52 @@ static void report_locked() {
+                       (unsigned long long) g_par_dec_experts,
+                       par_mib, par_ms, par_bw);
+     }
++    {
++        int         n_bundled_tbl = 0;
++        std::string bundled_layers;
++        for (const table_t & t : g_tables) {
++            if (t.bundle_id >= 0) {
++                n_bundled_tbl++;
++            }
++        }
++        for (const bundle_t & b : g_bundles) {
++            char buf[32];
++            snprintf(buf, sizeof(buf), "%sL%d", bundled_layers.empty() ? "" : ",", b.layer);
++            bundled_layers += buf;
++        }
++        GGML_LOG_INFO("%s: expert bundles (%s): %zu bundle(s), %d/%zu table(s) bundled, declined=%zu, layers=[%s]; "
++                      "sibling_targets=%llu, row_order=%llu/%llu, serial_accesses=%llu, remap_siblings=%llu; "
++                      "bundle_waves=%llu experts=%llu MiB=%.1f\n",
++                      __func__, g_bundle ? "on" : "OFF (MOE_EXPERT_BUNDLE=0)",
++                      g_bundles.size(), n_bundled_tbl, g_tables.size(), g_bundle_declined.size(),
++                      bundled_layers.c_str(),
++                      (unsigned long long) g_bundle_sibling_targets,
++                      (unsigned long long) g_bundle_row_order_reorders,
++                      (unsigned long long) g_bundle_row_order_calls,
++                      (unsigned long long) g_bundle_serial_accesses,
++                      (unsigned long long) g_bundle_remap_siblings,
++                      (unsigned long long) g_bundle_waves,
++                      (unsigned long long) g_bundle_wave_experts,
++                      (double) g_bundle_wave_bytes / (1024.0 * 1024.0));
++        if (g_bundle) {
++            for (const bundle_t & b : g_bundles) {
++                std::string tables;
++                for (size_t i = 0; i < b.tables.size(); i++) {
++                    char buf[160];
++                    snprintf(buf, sizeof(buf), "%st%d:%s", i ? ", " : "", b.tables[i], b.roles[i].c_str());
++                    tables += buf;
++                }
++                GGML_LOG_INFO("%s: expert bundle: layer=%d dev=%d n_experts=%d expert_bytes=%zu host_bytes=%zu "
++                              "wtype=%s tables=[%s]\n",
++                              __func__, b.layer, b.device, b.n_experts, b.expert_bytes, b.host_bytes,
++                              ggml_type_name(b.wtype), tables.c_str());
++            }
++            for (const bundle_decline_t & d : g_bundle_declined) {
++                GGML_LOG_INFO("%s: expert bundle declined: layer=%d dev=%d role=%s: %s\n",
++                              __func__, d.layer, d.device, d.role.c_str(), d.why.c_str());
++            }
++        }
++    }
+     if (g_bounce_map_calls > 0) {
+         // wip/host-read-transport: the same reads served by the MODEL MAPPING.  Print it beside the storage
+         // line so the two arms of an A/B are both visible (a map arm has zero storage reads and would
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.h b/ggml/src/ggml-cuda/moe-expert-cache.h
+index 3eead8f4d15db3f90905187e30a74f56a8b43461..8ad3b44ef09c44f8d0e64c2a3f674239e5c045f5 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.h
++++ b/ggml/src/ggml-cuda/moe-expert-cache.h
+@@ -26,6 +26,10 @@
+ //                              from *free* memory, so `--fit` need not know about it)
+ //   MOE_EXPERT_CACHE_PREFILL_SEED=0  disable the prompt-routing seed (default 1)
+ //   MOE_EXPERT_CACHE_PREFILL_SEED_N=N  cap the seeded experts/table (0 = all slots)
++//   MOE_EXPERT_BUNDLE=0        campaign Stage 2 diagnostic/kill switch: disable the logical sibling
++//                              expert-bundle registry and shared bundle access wave (default ON on the
++//                              expert-bundles campaign branch; 0 restores per-table behavior).  Per-table
++//                              arena slots/residency stay untouched either way.
+ //   MOE_EXPERT_HEATMAP=0             disable the persistent cross-run expert heat map (default 1;
+ //                                    only active when the cache serves host-expert tables)
+ //   MOE_EXPERT_HEATMAP=load          load and seed from the heat map but never write it (aliases ro,
+-- 
+2.98.0
+

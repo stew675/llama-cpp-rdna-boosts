@@ -1,0 +1,630 @@
+From 5dbf49d8ceb594cbe88a1e6acb9f1862c359311b Mon Sep 17 00:00:00 2001
+From: Stew Forster <ci@rdna-boosts.invalid>
+Date: Fri, 1 Jan 2027 17:52:00 -0600
+Subject: [PATCH 4/5] expert-bundles Stage 5: row-aware whole-expert bundle
+ CPU/GPU partitioning
+
+Integrate bundle/row priority with the opt-in MOE_CPU_MISS_POOL: one whole-expert CPU/GPU decision per logical bundle (all sibling tables and rows together, bundle-min capacity, never split). GPU keeps VRAM hits and cold-capable multi-row permanent-slot earners; CPU takes excess whole experts, fewest rows first. Eager, devremap repair-batch and remap-kernel paths are bundle-aware with sibling-consistency validation/suppression; per-table fallback retained for declined/fused/split tables and MOE_EXPERT_BUNDLE=0. Add Stage 5 -lv 4 census.
+---
+ ggml/src/ggml-cuda/moe-expert-cache.cu | 526 ++++++++++++++++++++++++-
+ 1 file changed, 506 insertions(+), 20 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index cb8d91128153b3029017fc75e7a1a9fd04d0fba2..f9799ffb21bc6c1ed18aa74e76d8e10aceaa4cc5 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -1071,6 +1071,14 @@ static uint64_t g_bundle_vram_fills           = 0;   // logical paired fills (al
+ static uint64_t g_bundle_vram_evictions       = 0;   // shared evictions of a paired slot
+ static uint64_t g_bundle_vram_sink_demotes    = 0;   // paired arena->pool demotes (one record D2H)
+ static uint64_t g_bundle_vram_sink_bytes      = 0;
++// expert-bundles Stage 5 census: row-aware, whole-expert CPU/GPU partitioning across a logical bundle.
++static uint64_t g_bundle_cpu_decisions        = 0;   // committed bundle-wide CPU plans (per op/table)
++static uint64_t g_bundle_cpu_whole_experts    = 0;   // whole experts delegated to CPU (distinct per plan)
++static uint64_t g_bundle_cpu_rows             = 0;   // routed rows delegated to CPU
++static uint64_t g_bundle_cpu_multirow         = 0;   // delegated experts serving > 1 row in the window
++static uint64_t g_bundle_cpu_perm_gpu         = 0;   // cold-capable (permanent-slot earner) experts kept on GPU
++static uint64_t g_bundle_cpu_fallbacks        = 0;   // bundles declined to GPU-only (sibling ineligible/mixed)
++static uint64_t g_bundle_cpu_split_guard      = 0;   // mixed sibling plans detected and dropped (must stay 0)
+ bool    g_sizing_applied    = false;
+ bool    g_sizing_identity_mode = false;
+ int     g_sizing_min_s      = 0;
+@@ -14587,6 +14595,208 @@ static int cpu_pool_table_max_jobs_locked(const table_t & t, int64_t n_tok) {
+             /*gpu_glu_multiwave=*/false, /*rdna4_extended_out_buf=*/use_rdna4_out_buf);
+ }
+ 
++// expert-bundles Stage 5: row-aware, whole-expert CPU/GPU partitioning across a logical bundle.  One decision
++// per (bundle, expert id) applies to EVERY sibling table and every routed row of this window, so a bundle is
++// never split between the CPU-miss pool and the GPU.  GPU keeps the high-value experts: unchanged VRAM hits,
++// then cold-capable misses (the "permanent-slot earners") serving the most rows; the CPU pool takes the excess
++// whole experts (non-cold misses first when the L2-only policy is off, then fewest rows first).  A bundle whose
++// siblings are not all CPU-eligible/consistent declines to GPU-only for the whole bundle.  Caller holds g_mutex
++// and device_guard(t.device).
++static bool cpu_pool_partition_bundle_locked(
++        table_t &              t,
++        const int32_t *        raw_ids,
++        int64_t                n_used,
++        int64_t                n_tok,
++        void *                 stream,
++        std::vector<int32_t> & cpu_ids_out,
++        int *                  n_cpu_misses_out) {
++    *n_cpu_misses_out = 0;
++    const int64_t n = n_used * n_tok;
++    const bundle_t & b = g_bundles[(size_t) t.bundle_id];
++    auto decline = [&]() {
++        ++g_bundle_cpu_fallbacks;
++        return false;
++    };
++    if (n <= 0 || n > (int64_t) (t.n_experts * 8) || t.bundle_id < 0 ||
++        (size_t) t.bundle_id >= g_bundles.size() || b.tables.size() < 2) {
++        return decline();
++    }
++    const double pcie_frac = moe_cpu_pool_get_pcie_frac(t.device);
++    if (pcie_frac >= 1.0) {
++        // Preserve the per-table pregate passive telemetry even when the device is DMA-only.
++        const bool settled = moe_cpu_pool_settled_dma_only(t.device);
++        if (!settled || ((t.cpu_pool_hit_sample_ctr++ & 63u) == 0u)) {
++            int64_t vram_hits = 0, l3_misses = 0, l2_miss_bytes = 0, l3_miss_bytes = 0, route_acc = 0;
++            const int64_t eb = (int64_t) t.expert_bytes;
++            for (int64_t i = 0; i < n; ++i) {
++                const int32_t e = raw_ids[i];
++                if (e >= 0 && e < t.n_experts) {
++                    ++route_acc;
++                    if (t.expert_slot.find(e) != t.expert_slot.end()) {
++                        ++vram_hits;
++                    } else if (table_expert_in_l2_cold_peek_locked(t, e)) {
++                        l2_miss_bytes += eb;
++                    } else {
++                        ++l3_misses;
++                        l3_miss_bytes += eb;
++                    }
++                }
++            }
++            if (route_acc > 0) {
++                (void) moe_cpu_pool_observe_routing_hits_ex(
++                        t.device, vram_hits, l3_misses, route_acc, l2_miss_bytes, l3_miss_bytes, n_tok);
++            }
++        }
++        return false;
++    }
++    if (!moe_cpu_pool_stream_ready(t.device, stream)) {
++        return decline();
++    }
++    int  max_cpu = INT32_MAX;
++    bool ram_only_ref = false;
++    bool have_ref = false;
++    for (int sid : b.tables) {
++        if (sid < 0 || sid >= (int) g_tables.size()) {
++            return decline();
++        }
++        table_t & u = g_tables[(size_t) sid];
++        const moe_cpu_qtype qtu = moe_cpu_pool_qtype_from_ggml(u.wtype);
++        if (u.device != t.device || u.n_experts != t.n_experts || u.identity || u.host == nullptr ||
++            u.n_slices != 0 || u.arena == nullptr || u.slots <= 0 || u.cpu_ids_dev == nullptr ||
++            u.cpu_ids_cap < n || !moe_cpu_pool_device_active(u.device) ||
++            !moe_cpu_pool_qtype_supported(qtu) || !table_gpu_cold_ready_locked(u)) {
++            return decline();
++        }
++        const int mc = cpu_pool_table_max_jobs_locked(u, n_tok);
++        if (mc <= 0) {
++            return decline();
++        }
++        if (mc < max_cpu) {
++            max_cpu = mc;
++        }
++        const bool host_cold_ok = u.host_dev != nullptr && u.cold_safe && u.n_slices == 0;
++        const bool ram_only = moe_cpu_pool_l2_only() ? !table_cold_ok(u) : !host_cold_ok;
++        if (!have_ref) {
++            ram_only_ref = ram_only;
++            have_ref = true;
++        } else if (ram_only != ram_only_ref) {
++            return decline();
++        }
++    }
++    if (max_cpu <= 0) {
++        return decline();
++    }
++    std::vector<int32_t> rows((size_t) t.n_experts, 0);
++    int64_t route_acc = 0;
++    for (int64_t i = 0; i < n; ++i) {
++        const int32_t e = raw_ids[i];
++        if (e >= 0 && e < t.n_experts) {
++            rows[(size_t) e]++;
++            ++route_acc;
++        }
++    }
++    struct bundle_cpu_cand_t {
++        int32_t e;
++        int     rows;
++        int     group;   // 0 = non-cold miss (CPU first), 1 = cold-capable / permanent-slot earner
++    };
++    std::vector<bundle_cpu_cand_t> cands;
++    cands.reserve((size_t) t.n_experts);
++    int64_t vram_rows    = 0;
++    int64_t eligible_rows= 0;
++    for (int32_t e = 0; e < t.n_experts; ++e) {
++        const int32_t cnt = rows[(size_t) e];
++        if (cnt <= 0) {
++            continue;
++        }
++        bool vram_all = true, vram_any = false;
++        bool cold_all = true;
++        for (int sid : b.tables) {
++            table_t & u = g_tables[(size_t) sid];
++            const bool r = u.expert_slot.find(e) != u.expert_slot.end();
++            vram_all = vram_all && r;
++            vram_any = vram_any || r;
++            bool cold = g_cold_uva && u.cold_safe && u.host_dev != nullptr;
++            if (!cold) {
++                cold = pool_cold_slot_locked(u, e) >= 0;
++            }
++            cold_all = cold_all && cold;
++        }
++        if (vram_any && !vram_all) {
++            return decline();   // sibling residency maps disagree: keep the whole bundle on GPU
++        }
++        if (vram_all) {
++            vram_rows += cnt;
++            continue;
++        }
++        if (ram_only_ref && !cold_all) {
++            continue;           // L2-only policy: only cold-capable misses may be delegated
++        }
++        eligible_rows += cnt;
++        cands.push_back({ e, cnt, cold_all ? 1 : 0 });
++    }
++    int target_cpu = 0;
++    if (eligible_rows > 0) {
++        double frac = 1.0 - pcie_frac;
++        if (frac < 0.0) frac = 0.0;
++        if (frac > 1.0) frac = 1.0;
++        target_cpu = (int) std::llround((double) eligible_rows * frac);
++        if (target_cpu == 0 && frac > 0.0) {
++            target_cpu = 1;
++        }
++        if (target_cpu > max_cpu) {
++            target_cpu = max_cpu;
++        }
++    }
++    std::sort(cands.begin(), cands.end(), [](const bundle_cpu_cand_t & a, const bundle_cpu_cand_t & b) {
++        if (a.group != b.group) return a.group < b.group;
++        if (a.rows  != b.rows)  return a.rows  < b.rows;
++        return a.e < b.e;
++    });
++    std::vector<uint8_t> picked((size_t) t.n_experts, 0);
++    int picked_rows = 0, picked_experts = 0, picked_multi = 0;
++    for (const bundle_cpu_cand_t & c : cands) {
++        if (picked_rows >= target_cpu) {
++            break;
++        }
++        if (picked_rows + c.rows > max_cpu) {
++            continue;
++        }
++        picked[(size_t) c.e] = 1;
++        picked_rows += c.rows;
++        ++picked_experts;
++        if (c.rows > 1) {
++            ++picked_multi;
++        }
++    }
++    const bool still_active = (route_acc > 0)
++        ? moe_cpu_pool_observe_routing_hits_ex(t.device, vram_rows, 0, route_acc, 0, 0, n_tok)
++        : moe_cpu_pool_device_active(t.device);
++    if (!moe_cpu_pool_should_commit_partition_plan(still_active, /*device_faulted=*/false, picked_rows)) {
++        return false;
++    }
++    cpu_ids_out.assign((size_t) n, -1);
++    for (int64_t i = 0; i < n; ++i) {
++        const int32_t e = raw_ids[i];
++        if (e >= 0 && e < t.n_experts && picked[(size_t) e]) {
++            cpu_ids_out[(size_t) i] = e;
++        }
++    }
++    *n_cpu_misses_out = picked_rows;
++    ++g_bundle_cpu_decisions;
++    g_bundle_cpu_whole_experts += (uint64_t) picked_experts;
++    g_bundle_cpu_rows          += (uint64_t) picked_rows;
++    g_bundle_cpu_multirow      += (uint64_t) picked_multi;
++    int perm_gpu = 0;
++    for (const bundle_cpu_cand_t & c : cands) {
++        if (c.group == 1 && !picked[(size_t) c.e]) {
++            ++perm_gpu;
++        }
++    }
++    g_bundle_cpu_perm_gpu += (uint64_t) perm_gpu;
++    return true;
++}
++
+ // Shared Phase 1 CPU-miss partition helper (used by both moe_cache_update_host and devremap_submirror_repair_batch).
+ // Caller holds g_mutex and device_guard(t.device).
+ static bool cpu_pool_partition_table_locked(
+@@ -14598,6 +14808,11 @@ static bool cpu_pool_partition_table_locked(
+         std::vector<int32_t> & cpu_ids_out,
+         int *                  n_cpu_misses_out) {
+     *n_cpu_misses_out = 0;
++    if (g_bundle && t.bundle_id >= 0 && (size_t) t.bundle_id < g_bundles.size() &&
++        g_bundles[(size_t) t.bundle_id].tables.size() >= 2) {
++        return cpu_pool_partition_bundle_locked(
++                t, raw_ids, n_used, n_tok, stream, cpu_ids_out, n_cpu_misses_out);
++    }
+     const int64_t n = n_used * n_tok;
+     if (n <= 0 || t.cpu_ids_dev == nullptr || t.cpu_ids_cap < n || t.identity || t.host == nullptr ||
+         t.n_slices != 0 || t.arena == nullptr || t.slots <= 0 || !moe_cpu_pool_device_active(t.device)) {
+@@ -16368,6 +16583,13 @@ void moe_cache_forget_all(int device) {
+         g_bundle_vram_evictions        = 0;
+         g_bundle_vram_sink_demotes     = 0;
+         g_bundle_vram_sink_bytes       = 0;
++        g_bundle_cpu_decisions         = 0;
++        g_bundle_cpu_whole_experts     = 0;
++        g_bundle_cpu_rows              = 0;
++        g_bundle_cpu_multirow          = 0;
++        g_bundle_cpu_perm_gpu          = 0;
++        g_bundle_cpu_fallbacks         = 0;
++        g_bundle_cpu_split_guard       = 0;
+     }
+     for (auto it = g_dr_key_to_id.begin(); it != g_dr_key_to_id.end(); ) {
+         const int nid = (it->second >= 0 && (size_t) it->second < new_id.size()) ? new_id[(size_t) it->second] : -1;
+@@ -24993,6 +25215,7 @@ struct moe_devremap_jobs {
+     uint32_t        cpu_pcie_q16[MOE_DEVREMAP_MAX_JOBS]; // fallback fixed-point pcie_frac in [0..65536]
+     const uint32_t * cpu_pcie_q16_dev;                   // live coherent mapped live_pcie_q16 (nullptr => use cpu_pcie_q16[j])
+     uint8_t         cpu_is_pool[MOE_DEVREMAP_MAX_JOBS];  // 1 when L2 pool-backed (ps = slot - vram_slots), 0 when pinned host master
++    uint8_t         bundle_cpu[MOE_DEVREMAP_MAX_JOBS];   // 1 when the job shares a bundle-wide whole-expert CPU plan
+ };
+ 
+ static __device__ __forceinline__ uint32_t moe_devremap_load_u32_sys(const uint32_t * ptr) {
+@@ -25024,6 +25247,7 @@ static __global__ void moe_cache_remap_kernel(const int32_t * __restrict__ ids,
+     __shared__ int32_t s_raw[256];
+     __shared__ int32_t s_slot[256];
+     __shared__ int32_t s_cpu[256];
++    __shared__ int32_t s_pick[256];
+     const int  j          = blockIdx.y;
+     const int  n          = n_used * n_tok;
+     const bool chk        = jobs.check_miss[j] != 0;
+@@ -25082,27 +25306,97 @@ static __global__ void moe_cache_remap_kernel(const int32_t * __restrict__ ids,
+                         ++n_cold;
+                     }
+                 }
+-                const int  target_cpu = moe_devremap_target_cpu_from_q16(
+-                        n_cold, jobs.cpu_max_jobs[j], live_q16);
+-                const bool is_pool = jobs.cpu_is_pool[j] != 0;
+-                int taken = 0;
+-                for (int k = 0; k < n; ++k) {
+-                    const int32_t orig_slot = s_slot[k];
+-                    if (orig_slot >= vram_slots && taken < target_cpu) {
+-                        const int32_t raw_e = s_raw[k];
+-                        s_slot[k] = -1;
+-                        if (is_pool) {
+-                            const int32_t ps = orig_slot - vram_slots;
+-                            s_cpu[k] = (raw_e >= 0 && raw_e <= MOE_CPU_ID_RAW_MASK &&
+-                                        ps >= 0 && ps <= MOE_CPU_ID_POOL_MASK)
+-                                ? (MOE_CPU_ID_POOL_BIT | (ps << MOE_CPU_ID_POOL_SHIFT) | raw_e)
+-                                : raw_e;
++                const int  max_cpu    = jobs.cpu_max_jobs[j];
++                const int  target_cpu = moe_devremap_target_cpu_from_q16(n_cold, max_cpu, live_q16);
++                const bool is_pool    = jobs.cpu_is_pool[j] != 0;
++                if (jobs.bundle_cpu[j] != 0) {
++                    // expert-bundles Stage 5: one whole-expert CPU/GPU decision shared by every sibling job
++                    // in the bundle (identical map/slots/max_cpu/ids -> identical selection, never split).
++                    int n_pick = 0;
++                    int picked_rows = 0;
++                    while (picked_rows < target_cpu) {
++                        int32_t best_e = -1;
++                        int     best_rows = 0x7fffffff;
++                        for (int k = 0; k < n; ++k) {
++                            if (s_slot[k] < vram_slots) {
++                                continue;
++                            }
++                            const int32_t e = s_raw[k];
++                            if (e < 0 || e >= n_experts) {
++                                continue;
++                            }
++                            bool already = false;
++                            for (int p = 0; p < n_pick; ++p) {
++                                if (s_pick[p] == e) { already = true; break; }
++                            }
++                            if (already) {
++                                continue;
++                            }
++                            int rows = 0, rows_cold = 0;
++                            for (int q = 0; q < n; ++q) {
++                                if (s_raw[q] == e) {
++                                    ++rows;
++                                    if (s_slot[q] >= vram_slots) {
++                                        ++rows_cold;
++                                    }
++                                }
++                            }
++                            if (rows <= 0 || rows_cold != rows) {
++                                continue;
++                            }
++                            if (rows < best_rows || (rows == best_rows && e < best_e)) {
++                                best_rows = rows;
++                                best_e    = e;
++                            }
++                        }
++                        if (best_e < 0 || picked_rows + best_rows > max_cpu) {
++                            break;
++                        }
++                        s_pick[n_pick++] = best_e;
++                        picked_rows += best_rows;
++                    }
++                    for (int k = 0; k < n; ++k) {
++                        const int32_t orig_slot = s_slot[k];
++                        const int32_t raw_e     = s_raw[k];
++                        bool chosen = false;
++                        for (int p = 0; p < n_pick; ++p) {
++                            if (s_pick[p] == raw_e) { chosen = true; break; }
++                        }
++                        if (chosen) {
++                            s_slot[k] = -1;
++                            if (is_pool) {
++                                const int32_t ps = orig_slot - vram_slots;
++                                s_cpu[k] = (raw_e >= 0 && raw_e <= MOE_CPU_ID_RAW_MASK &&
++                                            ps >= 0 && ps <= MOE_CPU_ID_POOL_MASK)
++                                    ? (MOE_CPU_ID_POOL_BIT | (ps << MOE_CPU_ID_POOL_SHIFT) | raw_e)
++                                    : raw_e;
++                            } else {
++                                s_cpu[k] = raw_e;
++                            }
+                         } else {
+-                            s_cpu[k] = raw_e;
++                            s_cpu[k] = -1;
++                        }
++                    }
++                } else {
++                    int taken = 0;
++                    for (int k = 0; k < n; ++k) {
++                        const int32_t orig_slot = s_slot[k];
++                        if (orig_slot >= vram_slots && taken < target_cpu) {
++                            const int32_t raw_e = s_raw[k];
++                            s_slot[k] = -1;
++                            if (is_pool) {
++                                const int32_t ps = orig_slot - vram_slots;
++                                s_cpu[k] = (raw_e >= 0 && raw_e <= MOE_CPU_ID_RAW_MASK &&
++                                            ps >= 0 && ps <= MOE_CPU_ID_POOL_MASK)
++                                    ? (MOE_CPU_ID_POOL_BIT | (ps << MOE_CPU_ID_POOL_SHIFT) | raw_e)
++                                    : raw_e;
++                            } else {
++                                s_cpu[k] = raw_e;
++                            }
++                            ++taken;
++                        } else {
++                            s_cpu[k] = -1;
+                         }
+-                        ++taken;
+-                    } else {
+-                        s_cpu[k] = -1;
+                     }
+                 }
+             } else {
+@@ -25540,7 +25834,6 @@ static void devremap_submirror_repair_batch(std::unique_lock<std::mutex> & lock,
+     int                    cpu_n_miss[MOE_DEVREMAP_MAX_JOBS] = {};
+     decode_access_target_t targets[MOE_DEVREMAP_MAX_JOBS];
+ 
+-    int n_active = 0;
+     for (int j = 0; j < n_jobs; j++) {
+         out_ok[j] = false;
+         if (!want_repair[j]) {
+@@ -25583,6 +25876,100 @@ static void devremap_submirror_repair_batch(std::unique_lock<std::mutex> & lock,
+             cpu_used[j] = cpu_pool_partition_table_locked(
+                     u, lag_snap[j].data(), n_used, n_tok, stream, cpu_plan[j], &cpu_n_miss[j]);
+         }
++    }
++
++    // expert-bundles Stage 5: a logical bundle's sibling jobs in this repair batch must carry ONE whole-expert
++    // CPU/GPU plan over the same routing.  If any sibling is missing from the batch, had a failed/different
++    // probe, or the plans differ, drop CPU delegation for the whole bundle (GPU-only this pass) -- never split.
++    {
++        std::vector<int> seen_bundles;
++        for (int j = 0; j < n_jobs; j++) {
++            if (!want_repair[j] || lag_snap[j].size() != (size_t) n) {
++                continue;
++            }
++            const int tid = job_id[j];
++            if (tid < 0 || tid >= (int) g_tables.size()) {
++                continue;
++            }
++            const table_t & u = g_tables[(size_t) tid];
++            if (!g_bundle || u.bundle_id < 0 || (size_t) u.bundle_id >= g_bundles.size()) {
++                continue;
++            }
++            const bundle_t & b = g_bundles[(size_t) u.bundle_id];
++            if (b.tables.size() < 2 ||
++                std::find(seen_bundles.begin(), seen_bundles.end(), u.bundle_id) != seen_bundles.end()) {
++                continue;
++            }
++            seen_bundles.push_back(u.bundle_id);
++            bool   all_present = true;
++            bool   any_cpu     = false;
++            bool   all_cpu     = true;
++            bool   same_lag    = true;
++            int    first_j     = -1;
++            for (int sid : b.tables) {
++                int found = -1;
++                for (int k = 0; k < n_jobs; k++) {
++                    if (want_repair[k] && job_id[k] == sid && lag_snap[k].size() == (size_t) n) {
++                        found = k;
++                        break;
++                    }
++                }
++                if (found < 0) {
++                    all_present = false;
++                    break;
++                }
++                if (first_j < 0) {
++                    first_j = found;
++                } else if (lag_snap[found] != lag_snap[first_j]) {
++                    same_lag = false;
++                }
++                if (cpu_used[found]) {
++                    any_cpu = true;
++                } else {
++                    all_cpu = false;
++                }
++            }
++            bool consistent = all_present && same_lag && (!any_cpu || all_cpu);
++            if (consistent && any_cpu) {
++                for (int sid : b.tables) {
++                    int found = -1;
++                    for (int k = 0; k < n_jobs; k++) {
++                        if (want_repair[k] && job_id[k] == sid) {
++                            found = k;
++                            break;
++                        }
++                    }
++                    if (found < 0 || cpu_plan[found] != cpu_plan[first_j]) {
++                        consistent = false;
++                        break;
++                    }
++                }
++            }
++            if (!consistent) {
++                for (int sid : b.tables) {
++                    for (int k = 0; k < n_jobs; k++) {
++                        if (want_repair[k] && job_id[k] == sid) {
++                            cpu_used[k] = false;
++                            cpu_plan[k].clear();
++                            cpu_n_miss[k] = 0;
++                        }
++                    }
++                }
++                ++g_bundle_cpu_split_guard;
++            }
++        }
++    }
++
++    int n_active = 0;
++    for (int j = 0; j < n_jobs; j++) {
++        if (!want_repair[j] || lag_snap[j].size() != (size_t) n) {
++            continue;
++        }
++        const int tid = job_id[j];
++        if (tid < 0 || tid >= (int) g_tables.size()) {
++            continue;
++        }
++        table_t & u = g_tables[(size_t) tid];
+         std::vector<int32_t> gpu_lag;
+         const std::vector<int32_t> * lag_for_gpu = &lag_snap[j];
+         if (cpu_used[j]) {
+@@ -25926,6 +26313,7 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
+         jobs.cpu_max_jobs[j] = 0;
+         jobs.cpu_pcie_q16[j] = 65536u;
+         jobs.cpu_is_pool[j]  = 0;
++        jobs.bundle_cpu[j]   = 0;
+         cpu_kernel_wrote[j]  = false;
+         if (cpu_capture_on && u.cpu_ids_dev != nullptr && u.cpu_ids_cap >= n &&
+             moe_cpu_pool_device_active(u.device) && table_gpu_cold_ready_locked(u) &&
+@@ -25980,6 +26368,94 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
+             add_job(u, k);
+         }
+     }
++    // expert-bundles Stage 5: when CPU-pool wiring is active on a logical bundle, all sibling jobs in this
++    // launch share ONE whole-expert CPU/GPU decision (bundle-min capacity, identical slot map / pool tier /
++    // router ids -> the kernel's deterministic whole-expert selection is identical for every sibling).  If
++    // any sibling is absent/ineligible/inconsistent, suppress CPU wiring for the whole bundle: GPU-only.
++    if (g_bundle && n_jobs > 1 && live_q16_dev != nullptr) {
++        std::vector<int> seen_bundles;
++        for (int j = 0; j < n_jobs; j++) {
++            if (jobs.cpu_ids[j] == nullptr) {
++                continue;
++            }
++            const int tid = job_id[j];
++            if (tid < 0 || tid >= (int) g_tables.size()) {
++                continue;
++            }
++            const table_t & tj = g_tables[(size_t) tid];
++            if (tj.bundle_id < 0 || (size_t) tj.bundle_id >= g_bundles.size()) {
++                continue;   // unbundled table keeps the per-table fallback
++            }
++            const int bid = tj.bundle_id;
++            if (std::find(seen_bundles.begin(), seen_bundles.end(), bid) != seen_bundles.end()) {
++                continue;
++            }
++            seen_bundles.push_back(bid);
++            const bundle_t & b = g_bundles[(size_t) bid];
++            bool ok            = b.tables.size() >= 2 && b.arena_paired;
++            int  max_cpu       = INT32_MAX;
++            int  slots_ref     = -1;
++            int  is_pool_ref   = -1;
++            std::vector<int> job_of_sib;
++            for (int sid : b.tables) {
++                int found = -1;
++                for (int k = 0; k < n_jobs; k++) {
++                    if (job_id[k] == sid) {
++                        found = k;
++                        break;
++                    }
++                }
++                if (found < 0 || sid < 0 || sid >= (int) g_tables.size()) {
++                    ok = false;
++                    break;
++                }
++                table_t & u = g_tables[(size_t) sid];
++                if (jobs.cpu_ids[found] == nullptr || u.cpu_ids_dev == nullptr || u.cpu_ids_cap < n ||
++                    !moe_cpu_pool_device_active(u.device) || !table_gpu_cold_ready_locked(u) ||
++                    u.identity || u.host == nullptr || u.n_slices != 0 || u.slots <= 0) {
++                    ok = false;
++                    break;
++                }
++                const int mc = cpu_pool_table_max_jobs_locked(u, n_tok);
++                if (mc <= 0) {
++                    ok = false;
++                    break;
++                }
++                if (mc < max_cpu) {
++                    max_cpu = mc;
++                }
++                const int ip = table_cold_ok(u) ? 0 : 1;
++                if (slots_ref < 0) {
++                    slots_ref   = u.slots;
++                    is_pool_ref = ip;
++                } else if (slots_ref != u.slots || is_pool_ref != ip) {
++                    ok = false;
++                    break;
++                }
++                job_of_sib.push_back(found);
++            }
++            if (!ok || max_cpu <= 0 || job_of_sib.size() != b.tables.size()) {
++                for (int sid : b.tables) {
++                    for (int k = 0; k < n_jobs; k++) {
++                        if (job_id[k] == sid) {
++                            jobs.cpu_ids[k]      = nullptr;
++                            jobs.cpu_max_jobs[k] = 0;
++                            jobs.cpu_is_pool[k]  = 0;
++                            jobs.bundle_cpu[k]   = 0;
++                            cpu_kernel_wrote[k]  = false;
++                        }
++                    }
++                }
++                ++g_bundle_cpu_fallbacks;
++                continue;
++            }
++            for (int jj : job_of_sib) {
++                jobs.cpu_max_jobs[jj] = max_cpu;
++                jobs.cpu_is_pool[jj]  = is_pool_ref;
++                jobs.bundle_cpu[jj]   = 1;
++            }
++        }
++    }
+     // Routing -> slot ids; the kernel also writes the routing into the mapped pinned lag buffer for the next call's
+     // policy, with a completion flag (one block per job) or, for wider batches, an event per table.
+     for (int j = 0; j < n_jobs; j++) {
+@@ -28121,6 +28597,16 @@ static void report_locked() {
+                           (unsigned long long) g_bundle_vram_evictions,
+                           (unsigned long long) g_bundle_vram_sink_demotes,
+                           (double) g_bundle_vram_sink_bytes / (1024.0 * 1024.0));
++            GGML_LOG_INFO("%s: expert bundles cpu pool: decisions=%llu whole_experts=%llu rows=%llu multirow=%llu "
++                          "perm_earners_gpu=%llu fallbacks=%llu split_guard=%llu (one whole-expert CPU/GPU decision "
++                          "per bundle; every sibling table delegated together; MOE_CPU_MISS_POOL opt-in)\n",
++                          __func__, (unsigned long long) g_bundle_cpu_decisions,
++                          (unsigned long long) g_bundle_cpu_whole_experts,
++                          (unsigned long long) g_bundle_cpu_rows,
++                          (unsigned long long) g_bundle_cpu_multirow,
++                          (unsigned long long) g_bundle_cpu_perm_gpu,
++                          (unsigned long long) g_bundle_cpu_fallbacks,
++                          (unsigned long long) g_bundle_cpu_split_guard);
+             for (const bundle_decline_t & d : g_bundle_declined) {
+                 GGML_LOG_INFO("%s: expert bundle declined: layer=%d dev=%d role=%s: %s\n",
+                               __func__, d.layer, d.device, d.role.c_str(), d.why.c_str());
+-- 
+2.98.0
+
