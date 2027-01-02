@@ -1,0 +1,2149 @@
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 5e40388..23a2e6e 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -5875,6 +5875,96 @@ static void sched_moe_nosplit_prepare(ggml_backend_sched_t sched) {
+     }
+ }
+ 
++struct sched_v8_graph_fault_scope {
++    using defer_fn_t  = void (*)(ggml_backend_t, bool);
++    using finish_fn_t = enum ggml_status (*)(ggml_backend_t);
++
++    struct entry {
++        ggml_backend_t backend   = nullptr;
++        defer_fn_t     defer_fn  = nullptr;
++        finish_fn_t    finish_fn = nullptr;
++    };
++
++    entry entries[GGML_SCHED_MAX_BACKENDS];
++    int   n_entries = 0;
++    bool  finished  = false;
++
++    explicit sched_v8_graph_fault_scope(ggml_backend_sched_t sched) {
++        if (sched == nullptr || sched->n_splits <= 1 || sched->callback_eval != nullptr) {
++            return;
++        }
++        try {
++            for (int b = 0; b < sched->n_backends && n_entries < GGML_SCHED_MAX_BACKENDS; ++b) {
++                ggml_backend_t be = sched->backends[b];
++                if (be == nullptr) {
++                    continue;
++                }
++                ggml_backend_dev_t dev = ggml_backend_get_device(be);
++                if (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
++                    continue;
++                }
++                bool dup = false;
++                for (int k = 0; k < n_entries; ++k) {
++                    if (entries[k].backend == be) {
++                        dup = true;
++                        break;
++                    }
++                }
++                if (dup) {
++                    continue;
++                }
++                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
++                if (reg == nullptr) {
++                    continue;
++                }
++                auto defer_fn  = (defer_fn_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_v8_graph_fault_defer");
++                auto finish_fn = (finish_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_v8_graph_fault_finish");
++                if (defer_fn == nullptr || finish_fn == nullptr) {
++                    continue;
++                }
++                defer_fn(be, true);
++                entries[n_entries++] = { be, defer_fn, finish_fn };
++            }
++        } catch (...) {
++            for (int i = n_entries - 1; i >= 0; --i) {
++                entries[i].defer_fn(entries[i].backend, false);
++            }
++            n_entries = 0;
++            finished  = true;
++            throw;
++        }
++    }
++
++    enum ggml_status finish_and_check() {
++        if (finished) {
++            return GGML_STATUS_SUCCESS;
++        }
++        finished = true;
++        for (int i = 0; i < n_entries; ++i) {
++            entries[i].defer_fn(entries[i].backend, false);
++        }
++        enum ggml_status status = GGML_STATUS_SUCCESS;
++        for (int i = 0; i < n_entries; ++i) {
++            if (entries[i].finish_fn(entries[i].backend) != GGML_STATUS_SUCCESS) {
++                status = GGML_STATUS_FAILED;
++            }
++        }
++        return status;
++    }
++
++    ~sched_v8_graph_fault_scope() {
++        if (!finished) {
++            finished = true;
++            for (int i = 0; i < n_entries; ++i) {
++                entries[i].defer_fn(entries[i].backend, false);
++            }
++        }
++    }
++
++    sched_v8_graph_fault_scope(const sched_v8_graph_fault_scope &) = delete;
++    sched_v8_graph_fault_scope & operator=(const sched_v8_graph_fault_scope &) = delete;
++};
++
+ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
+     GGML_ASSERT(sched);
+ 
+@@ -5882,6 +5972,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+     sched_moe_register_tables(sched, sched->splits);
+     ggml_backend_sched_clear_input_events(sched);
+     ggml_backend_sched_pipe_begin(sched);
++    sched_v8_graph_fault_scope v8_fault_scope(sched);
+     ggml_backend_sched_compute_state st;
+     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
+         enum ggml_status ec = ggml_backend_sched_compute_split(sched, split_id, st);
+@@ -5890,7 +5981,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         }
+     }
+     ggml_backend_sched_pipe_end(sched);
+-    return GGML_STATUS_SUCCESS;
++    return v8_fault_scope.finish_and_check();
+ }
+ 
+ // the tensors already in the hash table keep their backend assignment (e.g. ggml_backend_sched_set_tensor_backend) and the backend ids of the previous graph are kept
+@@ -6515,23 +6606,33 @@ enum ggml_status ggml_backend_sched_graph_compute_async_pair(ggml_backend_sched_
+             ggml_backend_sched_compute_state st, st2;
+             sched_moe_register_tables(sched_a, sched_a->splits);
+             ggml_backend_sched_pipe_begin(sched_a);
+-            for (int split_id = 0; split_id < sched_a->n_splits; split_id++) {
+-                enum ggml_status ec = ggml_backend_sched_compute_split(sched_a, split_id, st);
+-                if (ec != GGML_STATUS_SUCCESS) {
+-                    return ec;
++            {
++                sched_v8_graph_fault_scope v8_fault_scope_a(sched_a);
++                for (int split_id = 0; split_id < sched_a->n_splits; split_id++) {
++                    enum ggml_status ec = ggml_backend_sched_compute_split(sched_a, split_id, st);
++                    if (ec != GGML_STATUS_SUCCESS) {
++                        return ec;
++                    }
++                }
++                ggml_backend_sched_pipe_end(sched_a);
++                const enum ggml_status v8_ec_a = v8_fault_scope_a.finish_and_check();
++                if (v8_ec_a != GGML_STATUS_SUCCESS) {
++                    return v8_ec_a;
+                 }
+             }
+-            ggml_backend_sched_pipe_end(sched_a);
+             sched_moe_register_tables(sched_b, sched_b->splits);
+             ggml_backend_sched_pipe_begin(sched_b);
+-            for (int split_id = 0; split_id < sched_b->n_splits; split_id++) {
+-                enum ggml_status ec = ggml_backend_sched_compute_split(sched_b, split_id, st2);
+-                if (ec != GGML_STATUS_SUCCESS) {
+-                    return ec;
++            {
++                sched_v8_graph_fault_scope v8_fault_scope_b(sched_b);
++                for (int split_id = 0; split_id < sched_b->n_splits; split_id++) {
++                    enum ggml_status ec = ggml_backend_sched_compute_split(sched_b, split_id, st2);
++                    if (ec != GGML_STATUS_SUCCESS) {
++                        return ec;
++                    }
+                 }
++                ggml_backend_sched_pipe_end(sched_b);
++                return v8_fault_scope_b.finish_and_check();
+             }
+-            ggml_backend_sched_pipe_end(sched_b);
+-            return GGML_STATUS_SUCCESS;
+         }
+     }
+     // splits are submitted alternately: a0 b0 a1 b1 ... Each backend runs its own in-order stream, so while
+@@ -6608,6 +6709,8 @@ enum ggml_status ggml_backend_sched_graph_compute_async_pair(ggml_backend_sched_
+         }
+         return ec;
+     };
++    sched_v8_graph_fault_scope v8_fault_scope_a(sched_a);
++    sched_v8_graph_fault_scope v8_fault_scope_b(sched_b);
+     for (int split_id = 0; split_id < n; split_id++) {
+         if (split_id < sched_a->n_splits) {
+             enum ggml_status ec = submit_ts("a", sched_a, split_id, st_a);
+@@ -6624,6 +6727,11 @@ enum ggml_status ggml_backend_sched_graph_compute_async_pair(ggml_backend_sched_
+     }
+     ggml_backend_sched_pipe_end(sched_a);
+     ggml_backend_sched_pipe_end(sched_b);
++    const enum ggml_status v8_ec_a = v8_fault_scope_a.finish_and_check();
++    const enum ggml_status v8_ec_b = v8_fault_scope_b.finish_and_check();
++    if (v8_ec_a != GGML_STATUS_SUCCESS || v8_ec_b != GGML_STATUS_SUCCESS) {
++        return GGML_STATUS_FAILED;
++    }
+     if (pair_ts) {
+         for (int i = 0; i < sched_a->n_backends; i++) {
+             ggml_backend_synchronize(sched_a->backends[i]);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 5c57904..3cace7b 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -134,6 +134,7 @@
+ #endif
+ #include <map>
+ #include <set>
++#include <unordered_map>
+ #include <memory>
+ #include <mutex>
+ #include <cstdarg>
+@@ -598,6 +599,8 @@ static void ggml_cuda_outside_alloc_note(int device, size_t size) {
+     }
+ }
+ 
++static std::atomic<int> g_cuda_comm_active_count{0};
++
+ #if defined(_WIN32) && defined(GGML_USE_HIP)
+ // Mechanism-level Windows WDDM spin-barrier guard: before any host-blocking HIP call
+ // (pool malloc/VMM growth, synchronous copy/wait, cold cublas handle creation), flush
+@@ -1360,6 +1363,10 @@ static std::mutex g_pool_leg_mtx; // the registry and changes of ggml_backend_cu
+ static std::vector<ggml_cuda_pool_leg *> g_pool_leg_reg[GGML_CUDA_MAX_DEVICES];
+ static size_t ggml_cuda_pool_leg_release_others(int device, const ggml_cuda_pool_leg * self);
+ 
++#ifdef USE_CUDA_GRAPH
++static void ggml_cuda_graph_set_v8_l3_ops(const ggml_cuda_graph * g, bool has_l3);
++#endif
++
+ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+     static const int MAX_BUFFERS = 256;
+     // wip/slab-transient-absorption (step 2b): concurrent wide-band blocks one pool can hold.  The band
+@@ -1500,6 +1507,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+         int n_captured = 0;
+         for (const auto & [key, graph] : ctx.cuda_graphs) {
+             n_captured += graph->instances.size();
++            ggml_cuda_graph_set_v8_l3_ops(graph.get(), false);
+         }
+         if (n_captured > 0) {
+             GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: memory freed, %d captured CUDA graphs must be captured again\n", device, n_captured);
+@@ -2209,7 +2217,170 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
+     internal_async(std::make_unique<ggml_cuda_internal_async>()) {
+ }
+ 
++// v8 strict per-context / per-stream ownership of deferred fault scope, pending flag,
++// and lazy done_event (zero hub header changes; lock-free fast paths for healthy/non-v8 runs).
++struct ggml_cuda_v8_ctx_state {
++    moe_cpu_v8_ctx_fault_state fault{};
++    void *                     done_event = nullptr;
++    int                        device     = -1;
++};
++
++static std::mutex                                                                   g_v8_ctx_fault_mu;
++static std::unordered_map<const ggml_backend_cuda_context *, ggml_cuda_v8_ctx_state> g_v8_ctx_fault_states;
++static std::atomic<int>                                                             g_v8_ctx_deferred_any{0};
++static std::atomic<int>                                                             g_v8_ctx_unverified_any{0};
++
++static void ggml_cuda_v8_ctx_set_defer(const ggml_backend_cuda_context * ctx, bool defer) {
++    if (ctx == nullptr) {
++        return;
++    }
++    if (!defer && g_v8_ctx_deferred_any.load(std::memory_order_acquire) == 0) {
++        return;
++    }
++    std::lock_guard<std::mutex> lk(g_v8_ctx_fault_mu);
++    if (defer) {
++        auto & st = g_v8_ctx_fault_states[ctx];
++        st.device = ctx->device;
++        if (st.fault.defer_depth == 0) {
++            g_v8_ctx_deferred_any.fetch_add(1, std::memory_order_release);
++        }
++        ++st.fault.defer_depth;
++    } else {
++        auto it = g_v8_ctx_fault_states.find(ctx);
++        if (it != g_v8_ctx_fault_states.end() && it->second.fault.defer_depth > 0) {
++            --it->second.fault.defer_depth;
++            if (it->second.fault.defer_depth == 0) {
++                g_v8_ctx_deferred_any.fetch_sub(1, std::memory_order_acq_rel);
++            }
++        }
++    }
++}
++
++static bool ggml_cuda_v8_ctx_is_deferred(const ggml_backend_cuda_context * ctx) {
++    if (ctx == nullptr || g_v8_ctx_deferred_any.load(std::memory_order_acquire) == 0) {
++        return false;
++    }
++    std::lock_guard<std::mutex> lk(g_v8_ctx_fault_mu);
++    auto it = g_v8_ctx_fault_states.find(ctx);
++    return it != g_v8_ctx_fault_states.end() && it->second.fault.defer_depth > 0;
++}
++
++static void ggml_cuda_v8_ctx_mark_unverified(const ggml_backend_cuda_context * ctx) {
++    if (ctx == nullptr) {
++        return;
++    }
++    std::lock_guard<std::mutex> lk(g_v8_ctx_fault_mu);
++    auto & st = g_v8_ctx_fault_states[ctx];
++    st.device = ctx->device;
++    if (!st.fault.unverified_l3) {
++        st.fault.unverified_l3 = true;
++        g_v8_ctx_unverified_any.fetch_add(1, std::memory_order_release);
++    }
++}
++
++static bool ggml_cuda_v8_ctx_consume_unverified(const ggml_backend_cuda_context * ctx) {
++    if (ctx == nullptr || g_v8_ctx_unverified_any.load(std::memory_order_acquire) == 0) {
++        return false;
++    }
++    std::lock_guard<std::mutex> lk(g_v8_ctx_fault_mu);
++    auto it = g_v8_ctx_fault_states.find(ctx);
++    if (it == g_v8_ctx_fault_states.end() || !it->second.fault.unverified_l3) {
++        return false;
++    }
++    it->second.fault.unverified_l3 = false;
++    g_v8_ctx_unverified_any.fetch_sub(1, std::memory_order_acq_rel);
++    return true;
++}
++
++static bool ggml_cuda_v8_ctx_wait_and_check_fault(const ggml_backend_cuda_context * ctx, void * stream) {
++    if (ctx == nullptr || stream == nullptr) {
++        return false;
++    }
++    void * ev = nullptr;
++    {
++        std::lock_guard<std::mutex> lk(g_v8_ctx_fault_mu);
++        auto & st = g_v8_ctx_fault_states[ctx];
++        st.device     = ctx->device;
++        ev            = st.done_event;
++        st.done_event = nullptr;
++    }
++    const bool faulted = moe_cpu_pool_v8_wait_and_check_graph_fault(ctx->device, stream, &ev);
++    if (ev != nullptr) {
++        bool returned = false;
++        {
++            std::lock_guard<std::mutex> lk(g_v8_ctx_fault_mu);
++            auto it = g_v8_ctx_fault_states.find(ctx);
++            if (it != g_v8_ctx_fault_states.end() && it->second.done_event == nullptr) {
++                it->second.done_event = ev;
++                returned = true;
++            }
++        }
++        if (!returned) {
++            moe_cpu_pool_v8_destroy_graph_event(ctx->device, ev);
++        }
++    }
++    return faulted;
++}
++
++static void ggml_cuda_v8_ctx_erase(const ggml_backend_cuda_context * ctx) {
++    if (ctx == nullptr) {
++        return;
++    }
++    void * ev  = nullptr;
++    int    dev = ctx->device;
++    {
++        std::lock_guard<std::mutex> lk(g_v8_ctx_fault_mu);
++        auto it = g_v8_ctx_fault_states.find(ctx);
++        if (it != g_v8_ctx_fault_states.end()) {
++            if (it->second.fault.defer_depth > 0) {
++                g_v8_ctx_deferred_any.fetch_sub(1, std::memory_order_acq_rel);
++            }
++            if (it->second.fault.unverified_l3) {
++                g_v8_ctx_unverified_any.fetch_sub(1, std::memory_order_acq_rel);
++            }
++            ev  = it->second.done_event;
++            dev = it->second.device >= 0 ? it->second.device : dev;
++            g_v8_ctx_fault_states.erase(it);
++        }
++    }
++    if (ev != nullptr) {
++        moe_cpu_pool_v8_destroy_graph_event(dev, ev);
++    }
++}
++
+ #ifdef USE_CUDA_GRAPH
++// v8 per-graph persistent has_v8_l3_ops side-table (zero hub header changes; lock-free fast path).
++static std::mutex                         g_v8_l3_graph_mu;
++static std::set<const ggml_cuda_graph *>  g_v8_l3_graphs;
++static std::atomic<int>                   g_v8_l3_graph_count{0};
++
++static bool ggml_cuda_graph_has_v8_l3_ops(const ggml_cuda_graph * g) {
++    if (g == nullptr || g_v8_l3_graph_count.load(std::memory_order_acquire) == 0) {
++        return false;
++    }
++    std::lock_guard<std::mutex> lk(g_v8_l3_graph_mu);
++    return g_v8_l3_graphs.count(g) != 0;
++}
++
++static void ggml_cuda_graph_set_v8_l3_ops(const ggml_cuda_graph * g, bool has_l3) {
++    if (g == nullptr) {
++        return;
++    }
++    if (!has_l3 && g_v8_l3_graph_count.load(std::memory_order_acquire) == 0) {
++        return;
++    }
++    std::lock_guard<std::mutex> lk(g_v8_l3_graph_mu);
++    if (has_l3) {
++        if (g_v8_l3_graphs.insert(g).second) {
++            g_v8_l3_graph_count.fetch_add(1, std::memory_order_release);
++        }
++    } else {
++        if (g_v8_l3_graphs.erase(g) != 0) {
++            g_v8_l3_graph_count.fetch_sub(1, std::memory_order_acq_rel);
++        }
++    }
++}
++
+ // The key is (first node, token width, weight identity, structural signature) -- a superset of upstream's
+ // bare first_node_ptr -- so decode, the speculative verify widths and per-layer subgraphs each keep their own
+ // captured graph.  Out of line here because the eviction/insert path needs the complete `ggml_cuda_graph`,
+@@ -2226,6 +2397,7 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const ggml_cuda_graph_ke
+         next_graph_eviction_time = time_now + 5'000'000;
+         for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ) {
+             if (!(it->first == key) && time_now - it->second->last_used_time >= 10'000'000) {
++                ggml_cuda_graph_set_v8_l3_ops(it->second.get(), false);
+                 it = cuda_graphs.erase(it);
+             } else {
+                 ++it;
+@@ -2245,9 +2417,11 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const ggml_cuda_graph_ke
+         while (cuda_graphs.size() >= max_entries && !cuda_graphs.empty()) {
+             auto victim = ggml_cuda_graph_lru_victim(cuda_graphs.begin(), cuda_graphs.end(),
+                 [](const auto & kv) { return kv.second->last_used_time; });
++            ggml_cuda_graph_set_v8_l3_ops(victim->second.get(), false);
+             cuda_graphs.erase(victim);
+         }
+         it = cuda_graphs.emplace(key, std::make_unique<ggml_cuda_graph>()).first;
++        ggml_cuda_graph_set_v8_l3_ops(it->second.get(), false);
+     }
+     it->second->last_used_time = time_now;
+     return it->second.get();
+@@ -2376,6 +2550,12 @@ static size_t ggml_cuda_pool_leg_release_others(int device, const ggml_cuda_pool
+ static void ggml_cuda_async_input_flush_done(int device, cudaStream_t stream);   // GGML_CUDA_ASYNC_INPUT_LAZY_DONE, below
+ 
+ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
++#ifdef USE_CUDA_GRAPH
++    for (const auto & kv : cuda_graphs) {
++        ggml_cuda_graph_set_v8_l3_ops(kv.second.get(), false);
++    }
++#endif
++    ggml_cuda_v8_ctx_erase(this);
+     {
+         std::lock_guard<std::mutex> lk(g_pool_leg_mtx);
+         compute_thread = std::thread::id(); // no other pool releases this context's cached blocks from here on
+@@ -7356,8 +7536,12 @@ struct ggml_backend_cuda_comm_context {
+ #ifdef GGML_USE_NCCL
+     std::vector<ncclComm_t>     comms;
+ #endif // GGML_USE_NCCL
++    bool                        v8_comm_tracked = false;
+ 
+     ~ggml_backend_cuda_comm_context() {
++        if (v8_comm_tracked) {
++            g_cuda_comm_active_count.fetch_sub(1, std::memory_order_acq_rel);
++        }
+         // The module owns its own staging and its own streams, so it is torn down before the ranks' backends are:
+         // its pipeline drains and frees them in its own `free`.  The library is then closed -- it is opened for
+         // this rank set only, never to find out whether it is usable (r401's rule), and never left open for a
+@@ -10163,6 +10347,10 @@ static void * ggml_backend_cuda_comm_init(ggml_backend_t * backends, size_t n_ba
+     }
+ 
+     auto * ret = new ggml_backend_cuda_comm_context;
++    if (n_backends > 1) {
++        ret->v8_comm_tracked = true;
++        g_cuda_comm_active_count.fetch_add(1, std::memory_order_release);
++    }
+     ret->backends.assign(backends, backends + n_backends);
+     ret->dev_ids.reserve(n_backends);
+     ret->rank_physical.reserve(n_backends);
+@@ -10464,6 +10652,10 @@ static void * ggml_backend_cuda_comm_init_rank(ggml_backend_t backend, int rank,
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+ 
+     auto * ret = new ggml_backend_cuda_comm_context;
++    if (world_size > 1) {
++        ret->v8_comm_tracked = true;
++        g_cuda_comm_active_count.fetch_add(1, std::memory_order_release);
++    }
+     ret->backends.push_back(backend);
+     ret->dev_ids.push_back(cuda_ctx->device);
+     ret->world_size = world_size;
+@@ -13213,7 +13405,12 @@ static void ggml_cuda_graph_instantiate(ggml_backend_cuda_context * cuda_ctx, gg
+         }
+         CUDA_CHECK(cudaDeviceSynchronize());
+         for (auto it = cuda_ctx->cuda_graphs.begin(); it != cuda_ctx->cuda_graphs.end(); ) {
+-            it = it->second.get() == graph ? std::next(it) : cuda_ctx->cuda_graphs.erase(it);
++            if (it->second.get() == graph) {
++                ++it;
++            } else {
++                ggml_cuda_graph_set_v8_l3_ops(it->second.get(), false);
++                it = cuda_ctx->cuda_graphs.erase(it);
++            }
+         }
+         for (auto & pool : cuda_ctx->pools[cuda_ctx->device]) {
+             if (pool != nullptr) {
+@@ -13846,6 +14043,42 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, gg
+ 
+     return graph->is_enabled();
+ }
++
++static bool ggml_cuda_comm_has_active() noexcept {
++    if (g_cuda_comm_active_count.load(std::memory_order_acquire) > 0) {
++        return true;
++    }
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    if (g_win32_comm_count.load(std::memory_order_acquire) > 0) {
++        return true;
++    }
++#endif
++    return false;
++}
++
++static bool ggml_cuda_cgraph_has_inplace_recurrent_state(const ggml_cgraph * cgraph) noexcept {
++    if (cgraph == nullptr) {
++        return false;
++    }
++    for (int i = 0; i < cgraph->n_nodes; ++i) {
++        const ggml_tensor * node = cgraph->nodes[i];
++        if (node == nullptr) {
++            continue;
++        }
++        switch (node->op) {
++            case GGML_OP_GATED_DELTA_NET:
++            case GGML_OP_GATED_LINEAR_ATTN:
++            case GGML_OP_SSM_CONV:
++            case GGML_OP_SSM_SCAN:
++            case GGML_OP_RWKV_WKV6:
++            case GGML_OP_RWKV_WKV7:
++                return true;
++            default:
++                break;
++        }
++    }
++    return false;
++}
+ #endif // USE_CUDA_GRAPH
+ 
+ 
+@@ -13965,6 +14198,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+     if (graph != nullptr && !op_timing && graph->is_enabled() && !ggml_cuda_fusion_stats_enabled(cuda_ctx->device)) {
+         // graph->uid is set only for a compatible graph (see ggml_cuda_graph_update_required), so a reused graph needs no new check
+         // -- except the KV stage decline, which can flip after that first check (issue #603).
++        moe_cpu_pool_v8_set_active_comm(ggml_cuda_comm_has_active());
+         const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
+         const bool graph_compatible = (graph_reused || ggml_cuda_graph_check_compability(cgraph)) &&
+                                       !ggml_cuda_graph_kv_stage_declines(cgraph) &&
+@@ -14058,6 +14292,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+     }
+ 
+     if (use_cuda_graph && cuda_graph_update_required) {
++        moe_cpu_pool_v8_clear_pass_captured_l3(cuda_ctx->device);
+         // Start CUDA graph capture
+         if (ggml_cuda_graph_trace()) {
+             GGML_LOG_WARN("%s: device %d: capturing graph (n_tokens=%d)\n", __func__, cuda_ctx->device,
+@@ -14084,6 +14319,74 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required,
+                                         use_cuda_graph ? graph : nullptr);
+     cuda_ctx->capturing = false;
++#ifdef USE_CUDA_GRAPH
++    if (use_cuda_graph && cuda_graph_update_required && graph != nullptr) {
++        ggml_cuda_graph_set_v8_l3_ops(graph, moe_cpu_pool_v8_take_pass_captured_l3(cuda_ctx->device));
++    }
++    if (use_cuda_graph && graph != nullptr) {
++        const moe_cpu_v8_graph_check_mode check_mode = moe_cpu_v8_select_graph_check_mode(
++                ggml_cuda_graph_has_v8_l3_ops(graph),
++                ggml_cuda_v8_ctx_is_deferred(cuda_ctx));
++        if (check_mode == MOE_V8_GRAPH_CHECK_DEFERRED_POLL) {
++            ggml_cuda_v8_ctx_mark_unverified(cuda_ctx);
++            if (moe_cpu_pool_v8_poll_graph_fault_nonblocking(cuda_ctx->device)) {
++                (void) ggml_cuda_v8_ctx_consume_unverified(cuda_ctx);
++                (void) cudaStreamSynchronize(cuda_ctx->stream());
++                (void) cudaGetLastError();
++                for (cudaGraphExec_t instance : graph->instances) {
++                    (void) cudaGraphExecDestroy(instance);
++                }
++                graph->instances.clear();
++                graph->warmup_complete = false;
++                ggml_cuda_graph_set_v8_l3_ops(graph, false);
++                GGML_LOG_ERROR("%s: device %d v8 L3 fault detected during multi-split HIP/CUDA graph execution; "
++                               "aborting pass loudly (next pass will run safe Mode A)\n",
++                               __func__, cuda_ctx->device);
++                cuda_ctx->convert_scratch_clear();
++                ggml_cuda_mmb_compute_done();
++                return GGML_STATUS_FAILED;
++            }
++        } else if (check_mode == MOE_V8_GRAPH_CHECK_IMMEDIATE_SYNC) {
++            if (ggml_cuda_v8_ctx_wait_and_check_fault(cuda_ctx, (void *) cuda_ctx->stream())) {
++                for (cudaGraphExec_t instance : graph->instances) {
++                    (void) cudaGraphExecDestroy(instance);
++                }
++                graph->instances.clear();
++                graph->warmup_complete = false;
++                ggml_cuda_graph_set_v8_l3_ops(graph, false);
++
++                const bool has_recurrent = ggml_cuda_cgraph_has_inplace_recurrent_state(cgraph);
++                const moe_cpu_v8_graph_recovery_action rec_action =
++                    moe_cpu_v8_select_graph_fault_recovery(has_recurrent);
++                if (rec_action == MOE_V8_GRAPH_RECOVERY_FAIL_LOUD_ABORT) {
++                    GGML_LOG_ERROR("%s: device %d v8 L3 fault inside HIP/CUDA graph with in-place recurrent state; "
++                                   "aborting pass loudly (next pass will run safe Mode A)\n",
++                                   __func__, cuda_ctx->device);
++                    cuda_ctx->convert_scratch_clear();
++                    ggml_cuda_mmb_compute_done();
++                    return GGML_STATUS_FAILED;
++                }
++                GGML_LOG_WARN("%s: device %d v8 L3 fault inside HIP/CUDA graph (KV-only); "
++                              "replaying pass once eagerly in Mode A\n",
++                              __func__, cuda_ctx->device);
++                cuda_ctx->q8_1_cache_clear();
++                ggml_cuda_fattn_new_graph_eval(*cuda_ctx);
++                cuda_ctx->mwr_done_graph = nullptr;
++                cuda_ctx->bf16_src1_cache_clear();
++                cuda_ctx->convert_scratch_clear();
++                ggml_cuda_mmb_yield_caches(cuda_ctx);
++                cuda_ctx->pool_stack_release_all();
++                ggml_cuda_mmb_set_active_ctx(cuda_ctx);
++                ggml_cuda_mmb_begin_graph();
++
++                use_cuda_graph             = false;
++                cuda_graph_update_required = false;
++                ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, false, false, nullptr);
++                cuda_ctx->capturing = false;
++            }
++        }
++    }
++#endif // USE_CUDA_GRAPH
+     if (t_gc) { g_ev_rest_us += ggml_time_us() - g_loop_start; }
+ 
+     // [TAG_CONVERT_SCRATCH]
+@@ -17879,11 +18182,42 @@ static bool ggml_backend_cuda_q4k_strips_convert(ggml_tensor * t) {
+         ggml_cuda_q4k_strips_convert(t, ((ggml_backend_cuda_buffer_context *) t->buffer->context)->device);
+ }
+ 
++static void ggml_backend_cuda_v8_graph_fault_defer(ggml_backend_t backend, bool defer) {
++    if (backend == nullptr || backend->context == nullptr) {
++        return;
++    }
++    ggml_backend_cuda_context * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
++    ggml_cuda_v8_ctx_set_defer(cuda_ctx, defer);
++}
++
++static enum ggml_status ggml_backend_cuda_v8_graph_fault_finish(ggml_backend_t backend) {
++    if (backend == nullptr || backend->context == nullptr) {
++        return GGML_STATUS_SUCCESS;
++    }
++    ggml_backend_cuda_context * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
++    if (!ggml_cuda_v8_ctx_consume_unverified(cuda_ctx)) {
++        return GGML_STATUS_SUCCESS;
++    }
++    if (ggml_cuda_v8_ctx_wait_and_check_fault(cuda_ctx, (void *) cuda_ctx->stream())) {
++        GGML_LOG_ERROR("%s: device %d v8 L3 fault detected at pass end after HIP/CUDA graph execution; "
++                       "aborting pass loudly (next pass will run safe Mode A)\n",
++                       __func__, cuda_ctx->device);
++        return GGML_STATUS_FAILED;
++    }
++    return GGML_STATUS_SUCCESS;
++}
++
+ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+     GGML_UNUSED(reg);
+     if (strcmp(name, "ggml_backend_cuda_q4k_strips_convert") == 0) {
+         return (void *) ggml_backend_cuda_q4k_strips_convert;
+     }
++    if (strcmp(name, "ggml_backend_cuda_v8_graph_fault_defer") == 0) {
++        return (void *) ggml_backend_cuda_v8_graph_fault_defer;
++    }
++    if (strcmp(name, "ggml_backend_cuda_v8_graph_fault_finish") == 0) {
++        return (void *) ggml_backend_cuda_v8_graph_fault_finish;
++    }
+     if (strcmp(name, "ggml_backend_cuda_kv_pool_mirror_buft") == 0) {
+         return (void *) ggml_backend_cuda_kv_pool_mirror_buft_for_dev;
+     }
+diff --git a/ggml/src/ggml-cuda/mmvq-moe.cu b/ggml/src/ggml-cuda/mmvq-moe.cu
+index facfd09..a0cb8fa 100644
+--- a/ggml/src/ggml-cuda/mmvq-moe.cu
++++ b/ggml/src/ggml-cuda/mmvq-moe.cu
+@@ -946,9 +946,10 @@ void mul_mat_vec_q_moe_launch(
+     // mul_mat_vec_q_moe with the 1-block mapped-memory publish and wait-and-accumulate kernels so
+     // host AVX2/scalar workers compute CPU-delegated misses concurrently with GPU VRAM-hit experts.
+     moe_cpu_pool_launch_ctx cpu_lctx{};
+-    const int32_t *  cpu_fb_up_ids   = nullptr;
+-    const int32_t *  cpu_fb_gate_ids = nullptr;
+-    const uint32_t * dirty_fb_flag   = nullptr;
++    const int32_t *  cpu_fb_up_ids      = nullptr;
++    const int32_t *  cpu_fb_gate_ids    = nullptr;
++    const uint32_t * dirty_fb_flag      = nullptr;
++    bool             dirty_v8_l3_rescue = false;
+     if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0 ||
+                   type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ2_S) {
+         const bool any_dirty = moe_cpu_pool_any_dirty_cpu_ids();
+@@ -1038,6 +1039,20 @@ void mul_mat_vec_q_moe_launch(
+                     cpu_fb_gate_ids = expect_glu ? gate_desc.cpu_ids_dev : nullptr;
+                     moe_cpu_pool_note_dirty_fallback(fdev, (void *) stream);
+                 } else if (dmode == MOE_CPU_DISPATCH_FAIL_CLOSED_FAULT) {
++                    const bool staged_has_l3 = (have_up && up_desc.cpu_ids_has_l3) ||
++                                               (expect_glu && have_gate && gate_desc.cpu_ids_has_l3);
++                    if (moe_cpu_v8_should_run_no_cold_base_dirty_rescue(
++                            have_up,
++                            have_up && up_desc.host != nullptr,
++                            expect_glu,
++                            have_gate,
++                            expect_glu && have_gate && gate_desc.host != nullptr,
++                            staged_has_l3,
++                            have_fb_ids,
++                            moe_cpu_pool_v8_l3_enabled())) {
++                        dirty_v8_l3_rescue = true;
++                        moe_cpu_pool_v8_latch_fault(fdev, "dirty_l3_no_gpu_cold_base");
++                    }
+                     moe_cpu_pool_mark_device_fault(fdev, "dirty cpu_ids_dev without GPU fallback flag/cold_base");
+                 }
+             }
+@@ -1085,7 +1100,7 @@ void mul_mat_vec_q_moe_launch(
+ 
+     if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0 ||
+                   type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ2_S) {
+-        if (cpu_lctx.active || dirty_fb_flag != nullptr) {
++        if (cpu_lctx.active || dirty_fb_flag != nullptr || dirty_v8_l3_rescue) {
+             moe_cpu_pool_fusion_args cpu_fargs{};
+             if (cpu_lctx.active) {
+                 cpu_fargs.glu_q8                = fusion.glu_q8;
+@@ -1172,7 +1187,7 @@ void mul_mat_vec_q_moe_launch(
+                         cpu_fargs,
+                         (void *) stream);
+             }
+-            if (v8_active_needs_dirty_rescue || (!cpu_lctx.active && dirty_fb_flag != nullptr)) {
++            if (v8_active_needs_dirty_rescue || dirty_v8_l3_rescue || (!cpu_lctx.active && dirty_fb_flag != nullptr)) {
+                 const bool expect_glu_d = (fusion.gate != nullptr);
+                 moe_cpu_pool_table_desc up_d{};
+                 moe_cpu_pool_table_desc gt_d{};
+@@ -1183,9 +1198,10 @@ void mul_mat_vec_q_moe_launch(
+                     (expect_glu_d && gt_d.cpu_ids_dirty && gt_d.cpu_ids_dev != nullptr);
+                 const bool staged_has_l3 =
+                     up_d.cpu_ids_has_l3 || (expect_glu_d && gt_d.cpu_ids_has_l3);
++                const bool force_all_delegated = v8_active_needs_dirty_rescue || dirty_v8_l3_rescue;
+                 if (h_up_d && (!expect_glu_d || h_gt_d) &&
+                     moe_cpu_v8_should_run_dirty_l3_rescue(
+-                        v8_active_needs_dirty_rescue,
++                        force_all_delegated,
+                         (!cpu_lctx.active && dirty_fb_flag != nullptr),
+                         has_dirty_ids,
+                         staged_has_l3,
+@@ -1223,7 +1239,7 @@ void mul_mat_vec_q_moe_launch(
+                             fusion.glu_limit,
+                             dfargs,
+                             (void *) stream,
+-                            v8_active_needs_dirty_rescue);
++                            force_all_delegated);
+                 }
+             }
+         }
+diff --git a/ggml/src/ggml-cuda/moe-cpu-pool-plan.h b/ggml/src/ggml-cuda/moe-cpu-pool-plan.h
+index fd15604..f817196 100644
+--- a/ggml/src/ggml-cuda/moe-cpu-pool-plan.h
++++ b/ggml/src/ggml-cuda/moe-cpu-pool-plan.h
+@@ -362,6 +362,16 @@ static MOE_CPU_POOL_HD inline bool moe_cpu_v8_gpu_fallback_allowed(uint32_t fb_f
+     return fb_flag == MOE_FB_GPU_COLD;
+ }
+ 
++// v8 publish-time fault fallback verdict shared by moe_cpu_pool_publish_kernel and offline UTs.
++// Whenever either the scanned lanes or the host-known op descriptor has any L3 sentinel lane,
++// publish-time faults (including early-break overflow at nj == 0) MUST emit MOE_FB_HOST_RESCUE (2u)
++// so conditional GPU cold fallback early-returns and Host Sync-Rescue + latch executes.
++static MOE_CPU_POOL_HD inline uint32_t moe_cpu_v8_publish_fault_fb(
++        bool lane_saw_l3,
++        bool op_has_l3_lanes = false) noexcept {
++    return (lane_saw_l3 || op_has_l3_lanes) ? MOE_FB_HOST_RESCUE : MOE_FB_GPU_COLD;
++}
++
+ // wip/moe-cpu-overlap B2: decode a CPU-delegated (enc >= 0) routing entry for GPU true fallback.
+ // - Pool-encoded ids (MOE_CPU_ID_POOL_BIT set) index the L2 pool cold base by their pool slot.
+ // - Raw ids (pool bit clear) index the pinned host-master cold base by the raw expert id.
+@@ -740,6 +750,7 @@ struct moe_cpu_pool_config {
+     // v8 L3 In-Place & Compute-Overlap Async Promotion knobs (inert when mode == MOE_CPU_POOL_OFF).
+     bool              v8_l3_inplace                = true;   // MOE_CPU_V8_L3_INPLACE (default 1)
+     bool              v8_promote                   = true;   // MOE_CPU_V8_PROMOTE (default 1)
++    bool              v8_sync_rescue               = false;  // MOE_CPU_V8_SYNC_RESCUE (default 0: Mode B graph; 1: Mode A eager)
+     double            v8_promote_max_gbps          = 8.0;    // MOE_V8_PROMOTE_MAX_GBPS (default 8.0)
+     int               v8_promote_max_exp_per_tok   = 4;      // MOE_V8_PROMOTE_MAX_EXPERTS_PER_TOK (default 4)
+     double            pregate_v8_l3_min_mib_per_tok = 8.0;   // MOE_CPU_PREGATE_V8_L3_MIN_MIB_PER_TOK (default 8.0)
+@@ -1054,9 +1065,11 @@ static inline void moe_cpu_pool_parse_v8_config(
+         const char *          env_v8_promote_max_gbps,
+         const char *          env_v8_promote_max_exp_per_tok,
+         const char *          env_pregate_v8_l3_min_mib_per_tok,
+-        const char *          env_pregate_v8_l3_excess_mib) noexcept {
++        const char *          env_pregate_v8_l3_excess_mib,
++        const char *          env_v8_sync_rescue = nullptr) noexcept {
+     cfg.v8_l3_inplace  = moe_cpu_pool_parse_v8_env_bool(env_v8_l3_inplace, cfg.v8_l3_inplace);
+     cfg.v8_promote     = moe_cpu_pool_parse_v8_env_bool(env_v8_promote, cfg.v8_promote);
++    cfg.v8_sync_rescue = moe_cpu_pool_parse_v8_env_bool(env_v8_sync_rescue, cfg.v8_sync_rescue);
+     cfg.v8_promote_max_gbps = moe_cpu_pool_parse_v8_env_double_pos(
+         env_v8_promote_max_gbps, cfg.v8_promote_max_gbps, 0.0, 256.0);
+     if (env_v8_promote_max_exp_per_tok != nullptr) {
+@@ -7818,10 +7831,11 @@ struct moe_cpu_v8_promote_budget {
+     }
+ };
+ 
+-// v8 Active-cpu_lctx L3 Fault Rescue decision contract (P1-1):
+-// Any active L3-delegated op that observes MOE_FB_HOST_RESCUE (timeout/overflow) or
+-// cpu_err_code != OK MUST execute 0-ULP Host Rescue at the exact same safety point before
+-// K_{next} runs (never latch-only return).
++// v8 Active-cpu_lctx L3 Fault Rescue decision contract (defense-in-depth):
++// Even under default MOE_CPU_V8_SYNC_RESCUE=0, any active L3-delegated op that observes
++// any non-zero cur_fb (MOE_FB_HOST_RESCUE, MOE_FB_GPU_COLD, or reserved) or cpu_err_code != OK
++// MUST execute 0-ULP Host Rescue at the exact same safety point before K_{next} runs
++// (never return ACTION_NONE or latch-only).
+ enum moe_cpu_v8_fault_action : uint32_t {
+     MOE_V8_FAULT_ACTION_NONE                = 0u, // healthy op (or pure L2 op with n_l3_lanes == 0)
+     MOE_V8_FAULT_ACTION_RESCUE_VIA_PAGE     = 1u, // latch + 0-ULP Host Rescue using doorbell page jobs
+@@ -7839,7 +7853,7 @@ static inline moe_cpu_v8_fault_action moe_cpu_v8_select_active_fault_action(
+     if (!has_l3_lanes) {
+         return MOE_V8_FAULT_ACTION_NONE;
+     }
+-    const bool faulted = (cur_fb == MOE_FB_HOST_RESCUE) || (cur_err != MOE_CPU_ERR_OK);
++    const bool faulted = (cur_fb != MOE_FB_NONE) || (cur_err != MOE_CPU_ERR_OK);
+     if (!faulted) {
+         return MOE_V8_FAULT_ACTION_NONE;
+     }
+@@ -7851,7 +7865,7 @@ static inline moe_cpu_v8_fault_action moe_cpu_v8_select_active_fault_action(
+                        : MOE_V8_FAULT_ACTION_RESCUE_VIA_DIRTY_L3;
+ }
+ 
+-// v8 Dirty-Fallback Host L3 Rescue gate (P2-2):
++// v8 Dirty-Fallback Host L3 Rescue gate:
+ // - Active-lctx fallback (rescue_all_delegated == true): always runs host dirty rescue to cover
+ //   all delegated rows.
+ // - Inactive publish-declined dirty fallback (dirty_fb_active && !rescue_all_delegated): enters
+@@ -7874,3 +7888,317 @@ static inline bool moe_cpu_v8_should_run_dirty_l3_rescue(
+     }
+     return staged_has_l3_lanes;
+ }
++
++// v8 Mode B (default HIP/CUDA Graph fast path) -> automatic fallback to Mode A (eager 0-ULP sync rescue).
++// Disallow capturing/replaying L3-delegated ops inside a HIP/CUDA graph whenever:
++//  - sync_rescue_env == true (MOE_CPU_V8_SYNC_RESCUE=1: user requires uninterrupted eager rescue even for GDN/SSM/RWKV),
++//  - graph_l3_fault_latched == true (device already hit an L3 fault in a graph and is permanently locked to Mode A), or
++//  - has_active_comm == true (multi-GPU -sm tensor AllReduce active; tail wait in graph_compute(dev0) would deadlock dev1).
++static inline bool moe_cpu_v8_graph_capture_allowed(
++        bool sync_rescue_env,
++        bool graph_l3_fault_latched,
++        bool has_active_comm) noexcept {
++    return !sync_rescue_env && !graph_l3_fault_latched && !has_active_comm;
++}
++
++enum moe_cpu_v8_graph_recovery_action : uint32_t {
++    MOE_V8_GRAPH_RECOVERY_FAIL_LOUD_ABORT = 0u, // in-place recurrent state (GDN/SSM/RWKV): fail loud, never silently corrupt or replay
++    MOE_V8_GRAPH_RECOVERY_REPLAY_EAGER    = 1u, // pure KV-only Transformer: safe to replay once eagerly with 0-ULP rescue
++};
++
++static inline moe_cpu_v8_graph_recovery_action moe_cpu_v8_select_graph_fault_recovery(
++        bool has_inplace_recurrent_state) noexcept {
++    return has_inplace_recurrent_state
++        ? MOE_V8_GRAPH_RECOVERY_FAIL_LOUD_ABORT
++        : MOE_V8_GRAPH_RECOVERY_REPLAY_EAGER;
++}
++
++// v8 post-latch pure-L3 dirty rescue gate (no GPU cold_base).
++// Deliberately does NOT gate on l3_eligible (which reflects whether future ops may delegate L3,
++// not whether already-staged L3 sentinel rows require host rescue).
++static inline bool moe_cpu_v8_should_run_no_cold_base_dirty_rescue(
++        bool have_up,
++        bool up_has_host,
++        bool expect_glu,
++        bool have_gate,
++        bool gate_has_host,
++        bool staged_has_l3,
++        bool have_fb_ids,
++        bool v8_l3_enabled) noexcept {
++    return v8_l3_enabled &&
++           have_fb_ids &&
++           staged_has_l3 &&
++           have_up && up_has_host &&
++           (!expect_glu || (have_gate && gate_has_host));
++}
++
++// v8 strict per-context / per-stream ownership of deferred fault scope and pending flag.
++struct moe_cpu_v8_ctx_fault_state {
++    int  defer_depth   = 0;
++    bool unverified_l3 = false;
++};
++
++template <size_t MaxContexts = 16>
++struct moe_cpu_v8_stream_fault_scope_tracker {
++    struct slot {
++        uint64_t                   ctx_id = 0u;
++        bool                       used   = false;
++        moe_cpu_v8_ctx_fault_state st{};
++    };
++
++    slot slots[MaxContexts]{};
++
++    void reset() noexcept {
++        for (size_t i = 0; i < MaxContexts; ++i) {
++            slots[i] = slot{};
++        }
++    }
++
++    int find_idx(uint64_t ctx_id) const noexcept {
++        for (size_t i = 0; i < MaxContexts; ++i) {
++            if (slots[i].used && slots[i].ctx_id == ctx_id) {
++                return (int) i;
++            }
++        }
++        return -1;
++    }
++
++    int find_or_insert_idx(uint64_t ctx_id) noexcept {
++        const int existing = find_idx(ctx_id);
++        if (existing >= 0) {
++            return existing;
++        }
++        for (size_t i = 0; i < MaxContexts; ++i) {
++            if (!slots[i].used) {
++                slots[i].used   = true;
++                slots[i].ctx_id = ctx_id;
++                slots[i].st     = moe_cpu_v8_ctx_fault_state{};
++                return (int) i;
++            }
++        }
++        return -1;
++    }
++
++    bool set_defer(uint64_t ctx_id, bool defer) noexcept {
++        const int idx = defer ? find_or_insert_idx(ctx_id) : find_idx(ctx_id);
++        if (idx < 0) {
++            return false;
++        }
++        if (defer) {
++            ++slots[idx].st.defer_depth;
++        } else if (slots[idx].st.defer_depth > 0) {
++            --slots[idx].st.defer_depth;
++        }
++        return true;
++    }
++
++    bool is_deferred(uint64_t ctx_id) const noexcept {
++        const int idx = find_idx(ctx_id);
++        return idx >= 0 && slots[idx].st.defer_depth > 0;
++    }
++
++    bool mark_unverified(uint64_t ctx_id) noexcept {
++        const int idx = find_or_insert_idx(ctx_id);
++        if (idx < 0) {
++            return false;
++        }
++        slots[idx].st.unverified_l3 = true;
++        return true;
++    }
++
++    bool consume_unverified(uint64_t ctx_id) noexcept {
++        const int idx = find_idx(ctx_id);
++        if (idx < 0 || !slots[idx].st.unverified_l3) {
++            return false;
++        }
++        slots[idx].st.unverified_l3 = false;
++        return true;
++    }
++
++    void erase_ctx(uint64_t ctx_id) noexcept {
++        const int idx = find_idx(ctx_id);
++        if (idx >= 0) {
++            slots[idx] = slot{};
++        }
++    }
++};
++
++// v8 pure-C++17 graph L3 side-table model verifying cleanup on invalidate and OOM-retry paths.
++template <size_t MaxGraphs = 32>
++struct moe_cpu_v8_graph_l3_sidetable_model {
++    struct entry {
++        uintptr_t ptr  = 0u;
++        bool      used = false;
++    };
++
++    entry entries[MaxGraphs]{};
++    int   count = 0;
++
++    void reset() noexcept {
++        for (size_t i = 0; i < MaxGraphs; ++i) {
++            entries[i] = entry{};
++        }
++        count = 0;
++    }
++
++    bool has(uintptr_t ptr) const noexcept {
++        if (ptr == 0u || count == 0) {
++            return false;
++        }
++        for (size_t i = 0; i < MaxGraphs; ++i) {
++            if (entries[i].used && entries[i].ptr == ptr) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    void set(uintptr_t ptr, bool has_l3) noexcept {
++        if (ptr == 0u) {
++            return;
++        }
++        if (has_l3) {
++            if (has(ptr)) {
++                return;
++            }
++            for (size_t i = 0; i < MaxGraphs; ++i) {
++                if (!entries[i].used) {
++                    entries[i].used = true;
++                    entries[i].ptr  = ptr;
++                    ++count;
++                    return;
++                }
++            }
++        } else {
++            if (count == 0) {
++                return;
++            }
++            for (size_t i = 0; i < MaxGraphs; ++i) {
++                if (entries[i].used && entries[i].ptr == ptr) {
++                    entries[i] = entry{};
++                    --count;
++                    return;
++                }
++            }
++        }
++    }
++
++    void clear_all(const uintptr_t * ptrs, size_t n) noexcept {
++        for (size_t i = 0; i < n; ++i) {
++            set(ptrs[i], false);
++        }
++    }
++
++    void erase_others(const uintptr_t * ptrs, size_t n, uintptr_t keep_ptr) noexcept {
++        for (size_t i = 0; i < n; ++i) {
++            if (ptrs[i] != keep_ptr) {
++                set(ptrs[i], false);
++            }
++        }
++    }
++
++    int active_count() const noexcept {
++        return count;
++    }
++};
++
++// v8 graph-fault check mode selector: multi-split scheduler passes defer the blocking event wait
++// to pass end (once per token) while keeping a 3-ns lock-free atomic poll on each split.
++// Never defers when sched->callback_eval != nullptr.
++enum moe_cpu_v8_graph_check_mode : uint32_t {
++    MOE_V8_GRAPH_CHECK_NONE           = 0u,
++    MOE_V8_GRAPH_CHECK_IMMEDIATE_SYNC = 1u,
++    MOE_V8_GRAPH_CHECK_DEFERRED_POLL  = 2u,
++};
++
++static inline moe_cpu_v8_graph_check_mode moe_cpu_v8_select_graph_check_mode(
++        bool graph_has_v8_l3_ops,
++        bool defer_to_pass_end,
++        bool has_eval_callback = false) noexcept {
++    if (!graph_has_v8_l3_ops) {
++        return MOE_V8_GRAPH_CHECK_NONE;
++    }
++    return (defer_to_pass_end && !has_eval_callback)
++        ? MOE_V8_GRAPH_CHECK_DEFERRED_POLL
++        : MOE_V8_GRAPH_CHECK_IMMEDIATE_SYNC;
++}
++
++// v8 fork/join multi-stream capture tracker: a single HIP/CUDA graph capture runs synchronously
++// on one host thread across stream(0) and any forked branch streams stream(1..k), so tracking the
++// captured-L3 bit per (host_thread, device) captures branch-stream L3 publishes while staying
++// strictly isolated across concurrent contexts/threads.
++template <size_t MaxDevices = 16>
++struct moe_cpu_v8_thread_capture_state {
++    bool captured_l3[MaxDevices]{};
++
++    void clear(int device) noexcept {
++        if (device >= 0 && (size_t) device < MaxDevices) {
++            captured_l3[(size_t) device] = false;
++        }
++    }
++
++    void mark(int device) noexcept {
++        if (device >= 0 && (size_t) device < MaxDevices) {
++            captured_l3[(size_t) device] = true;
++        }
++    }
++
++    bool take(int device) noexcept {
++        if (device < 0 || (size_t) device >= MaxDevices) {
++            return false;
++        }
++        const bool v = captured_l3[(size_t) device];
++        captured_l3[(size_t) device] = false;
++        return v;
++    }
++};
++
++// Production thread-local capture state helpers shared by moe-cpu-pool.cu and offline regression
++// tests: a single HIP/CUDA graph capture (including multi-stream fork/join branch streams) runs
++// synchronously on one host thread, so tracking the L3 bit per (host_thread, device) recognizes
++// branch-only L3 publishes at main-stream end-capture while staying isolated across threads.
++template <size_t MaxDevices = 16>
++static inline moe_cpu_v8_thread_capture_state<MaxDevices> & moe_cpu_v8_tls_capture_state() noexcept {
++    static thread_local moe_cpu_v8_thread_capture_state<MaxDevices> tl_state{};
++    return tl_state;
++}
++
++template <size_t MaxDevices = 16>
++static inline void moe_cpu_v8_tls_clear_pass_captured_l3(int device, uintptr_t /*main_stream*/ = 0) noexcept {
++    moe_cpu_v8_tls_capture_state<MaxDevices>().clear(device);
++}
++
++template <size_t MaxDevices = 16>
++static inline void moe_cpu_v8_tls_note_capture_publish(
++        int device, uintptr_t /*publish_stream*/, bool capturing, bool publish_l3_flag) noexcept {
++    if (capturing && publish_l3_flag) {
++        moe_cpu_v8_tls_capture_state<MaxDevices>().mark(device);
++    }
++}
++
++template <size_t MaxDevices = 16>
++static inline bool moe_cpu_v8_tls_take_pass_captured_l3(int device, uintptr_t /*main_stream*/ = 0) noexcept {
++    return moe_cpu_v8_tls_capture_state<MaxDevices>().take(device);
++}
++
++// v8 exception-safe multi-backend scope arming helper: if arming backend k fails (e.g. throws
++// std::bad_alloc), rolls back backends k-1..0 so no leaked defer_depth remains.
++template <typename Tracker, typename FailPred>
++static inline bool moe_cpu_v8_arm_scope_all_or_rollback(
++        Tracker &        tracker,
++        const uint64_t * ctx_ids,
++        size_t           n_ctx,
++        FailPred         should_fail) noexcept {
++    size_t armed = 0;
++    for (size_t i = 0; i < n_ctx; ++i) {
++        if (should_fail(i) || !tracker.set_defer(ctx_ids[i], true)) {
++            while (armed > 0) {
++                --armed;
++                (void) tracker.set_defer(ctx_ids[armed], false);
++            }
++            return false;
++        }
++        ++armed;
++    }
++    return true;
++}
+diff --git a/ggml/src/ggml-cuda/moe-cpu-pool.cu b/ggml/src/ggml-cuda/moe-cpu-pool.cu
+index 99ecc33..ad6adac 100644
+--- a/ggml/src/ggml-cuda/moe-cpu-pool.cu
++++ b/ggml/src/ggml-cuda/moe-cpu-pool.cu
+@@ -173,7 +173,8 @@ static __global__ void moe_cpu_pool_publish_kernel(
+         const uint32_t                       max_jobs,
+         const uint32_t                       inject_overflow,
+         const uint32_t                       want_gpu_glu,
+-        const uint32_t                       out_buf_limit) {
++        const uint32_t                       out_buf_limit,
++        const uint32_t                       op_has_l3_lanes) {
+     __shared__ moe_cpu_doorbell_job s_jobs[MOE_CPU_POOL_MAX_JOBS];
+     __shared__ uint64_t             s_x_src_off[MOE_CPU_POOL_MAX_JOBS];
+     __shared__ uint32_t             s_n_jobs;
+@@ -191,19 +192,29 @@ static __global__ void moe_cpu_pool_publish_kernel(
+             page->fallback_needed = 0u;
+             __threadfence_system();
+         } else if (moe_cpu_dev_load_acquire_sys(&page->failed_flag) != 0u) {
+-            // Prior op in the same captured graph faulted: n_jobs stays 0 (no host request), but if
+-            // any lane is delegated (>= 0) the fallback kernel must still recompute it on GPU.
++            // Prior op in the same captured graph or stream faulted: n_jobs stays 0 (no host request),
++            // but if any lane is delegated (>= 0) emit MOE_FB_HOST_RESCUE when any L3 lane is present,
++            // or MOE_FB_GPU_COLD for L2-only ops.
+             const uint32_t total = n_used * n_tok;
+             bool any_delegated = false;
++            bool any_l3_lane   = false;
+             for (uint32_t idx = 0u; idx < total; ++idx) {
+                 const int32_t ue = up_cpu_ids   != nullptr ? up_cpu_ids[idx]   : -1;
+                 const int32_t ge = gate_cpu_ids != nullptr ? gate_cpu_ids[idx] : -1;
+                 if (ue >= 0 || ge >= 0) {
+                     any_delegated = true;
+-                    break;
++                    if (moe_cpu_id_is_l3_sentinel(ue) ||
++                        (is_glu_flag != 0u && moe_cpu_id_is_l3_sentinel(ge))) {
++                        any_l3_lane = true;
++                    }
++                    if (any_l3_lane || op_has_l3_lanes != 0u) {
++                        break;
++                    }
+                 }
+             }
+-            page->fallback_needed = any_delegated ? 1u : 0u;
++            page->fallback_needed = any_delegated
++                ? moe_cpu_v8_publish_fault_fb(any_l3_lane, op_has_l3_lanes != 0u)
++                : MOE_FB_NONE;
+             __threadfence_system();
+             page->n_jobs = 0u;
+         } else if (page->gpu_seq != 0u &&
+@@ -212,15 +223,24 @@ static __global__ void moe_cpu_pool_publish_kernel(
+             // without overwriting jobs/x_buf/out_buf.
+             const uint32_t total = n_used * n_tok;
+             bool any_delegated = false;
++            bool any_l3_lane   = false;
+             for (uint32_t idx = 0u; idx < total; ++idx) {
+                 const int32_t ue = up_cpu_ids   != nullptr ? up_cpu_ids[idx]   : -1;
+                 const int32_t ge = gate_cpu_ids != nullptr ? gate_cpu_ids[idx] : -1;
+                 if (ue >= 0 || ge >= 0) {
+                     any_delegated = true;
+-                    break;
++                    if (moe_cpu_id_is_l3_sentinel(ue) ||
++                        (is_glu_flag != 0u && moe_cpu_id_is_l3_sentinel(ge))) {
++                        any_l3_lane = true;
++                    }
++                    if (any_l3_lane || op_has_l3_lanes != 0u) {
++                        break;
++                    }
+                 }
+             }
+-            page->fallback_needed = any_delegated ? 1u : 0u;
++            page->fallback_needed = any_delegated
++                ? moe_cpu_v8_publish_fault_fb(any_l3_lane, op_has_l3_lanes != 0u)
++                : MOE_FB_NONE;
+             page->status = 2u;
+             __threadfence_system();
+             moe_cpu_dev_store_release_sys(&page->failed_flag, 1u);
+@@ -329,14 +349,14 @@ static __global__ void moe_cpu_pool_publish_kernel(
+                     op_flags |= MOE_CPU_DOORBELL_FLAG_GPU_GLU;
+                 }
+             }
+-            if (!fault && has_l3_lane && nj > 0u) {
++            if (!fault && (has_l3_lane || op_has_l3_lanes != 0u) && nj > 0u) {
+                 op_flags |= MOE_CPU_DOORBELL_FLAG_HAS_L3_LANE;
+             }
+ 
+             if (fault) {
+                 page->gpu_overflows   = page->gpu_overflows + 1u;
+                 page->status          = fault_code;
+-                page->fallback_needed = has_l3_lane ? MOE_FB_HOST_RESCUE : MOE_FB_GPU_COLD;
++                page->fallback_needed = moe_cpu_v8_publish_fault_fb(has_l3_lane, op_has_l3_lanes != 0u);
+                 __threadfence_system();
+                 moe_cpu_dev_store_release_sys(&page->failed_flag, 1u);
+                 __threadfence_system();
+@@ -1019,6 +1039,7 @@ struct moe_cpu_dev_state {
+     std::atomic<uint64_t>   wall_ticks_per_ms{0u};
+     std::atomic<bool>       wall_ticks_queried{false};
+     std::atomic<bool>       v8_l3_fault_latch{false};
++    std::atomic<bool>       v8_graph_l3_fault_latched{false};
+     std::atomic<uint64_t>   v8_tok_seq{0u};
+     std::atomic<int64_t>    stat_l3_inplace_jobs{0};
+     std::atomic<int64_t>    stat_l3_promote_ok{0};
+@@ -1040,7 +1061,8 @@ static moe_cpu_worker_pool & g_worker_pool_ref() {
+     return *p;
+ }
+ 
+-static std::atomic<int> g_active_dev_count{0};
++static std::atomic<int>  g_active_dev_count{0};
++static std::atomic<bool> g_v8_has_active_comm{false};
+ static std::atomic<int> g_configuring_devs{0};
+ static std::mutex       g_init_mu;
+ static std::mutex       g_bench_exec_mu; // Leaf lock serializing lazy cpu_bench() outside st.mu/g_cohort_mu.
+@@ -1539,7 +1561,8 @@ static const moe_cpu_pool_config & get_env_config() {
+                 std::getenv("MOE_V8_PROMOTE_MAX_GBPS"),
+                 std::getenv("MOE_V8_PROMOTE_MAX_EXPERTS_PER_TOK"),
+                 std::getenv("MOE_CPU_PREGATE_V8_L3_MIN_MIB_PER_TOK"),
+-                std::getenv("MOE_CPU_PREGATE_V8_L3_EXCESS_MIB"));
++                std::getenv("MOE_CPU_PREGATE_V8_L3_EXCESS_MIB"),
++                std::getenv("MOE_CPU_V8_SYNC_RESCUE"));
+         // v8 Pregate synergy: when L3 in-place is enabled, lower default L3 pregate triggers
+         // unless user explicitly overrode MOE_CPU_PREGATE_L3_MIN_MIB_PER_TOK / EXCESS_MIB.
+         if (c.mode != MOE_CPU_POOL_OFF && c.v8_l3_inplace) {
+@@ -2636,6 +2659,7 @@ static void release_and_teardown_device(int dev) {
+         st.wall_ticks_per_ms.store(0u, std::memory_order_relaxed);
+         st.wall_ticks_queried.store(false, std::memory_order_release);
+         st.v8_l3_fault_latch.store(false, std::memory_order_release);
++        st.v8_graph_l3_fault_latched.store(false, std::memory_order_release);
+         st.v8_tok_seq.store(0u, std::memory_order_relaxed);
+         st.stat_l3_inplace_jobs.store(0, std::memory_order_relaxed);
+         st.stat_l3_promote_ok.store(0, std::memory_order_relaxed);
+@@ -4255,7 +4279,16 @@ moe_cpu_pool_launch_ctx moe_cpu_pool_publish(
+ 
+     const uint32_t stride_ch_y_bytes  = stride_channel_y_blocks * (uint32_t) sizeof(block_q8_1);
+     const uint32_t stride_col_y_bytes = stride_col_y_blocks     * (uint32_t) sizeof(block_q8_1);
+-    const uint32_t inject_overflow = (get_env_config().inject_fault == MOE_CPU_INJECT_OVERFLOW) ? 1u : 0u;
++    const uint32_t inject_overflow    = (get_env_config().inject_fault == MOE_CPU_INJECT_OVERFLOW) ? 1u : 0u;
++    const bool     op_has_l3_eligible = up_desc.l3_eligible || (is_glu && gate_desc != nullptr && gate_desc->l3_eligible);
++    const bool     op_has_l3_lanes    = (up_desc.l3_eligible && up_desc.cpu_ids_has_l3) ||
++                                        (is_glu && gate_desc != nullptr && gate_desc->l3_eligible && gate_desc->cpu_ids_has_l3);
++    // A captured graph on an L3-eligible table may serve L3 sentinels on future replays even
++    // if the capture pass itself had zero L3 misses; persist pass_captured_l3 and emit HOST_RESCUE
++    // on publish-time overflow for the captured graph.
++    const bool     publish_l3_flag    = op_has_l3_lanes || (capturing && op_has_l3_eligible);
++    moe_cpu_v8_tls_note_capture_publish<GGML_CUDA_MAX_DEVICES>(
++            dev, (uintptr_t) s, capturing, publish_l3_flag);
+ 
+     moe_cpu_pool_publish_kernel<<<1, 256, 0, s>>>(
+             page_dev,
+@@ -4274,7 +4307,8 @@ moe_cpu_pool_launch_ctx moe_cpu_pool_publish(
+             (uint32_t) max_jobs,
+             inject_overflow,
+             want_gpu_glu,
+-            out_buf_limit);
++            out_buf_limit,
++            publish_l3_flag ? 1u : 0u);
+ 
+     if (!capturing && st.live_pcie_q16_shadow.load(std::memory_order_acquire) < 65536u) {
+         // Keep dispatcher hot and flush WDDM user-mode command buffer immediately (Pitfall P12).
+@@ -4292,9 +4326,8 @@ moe_cpu_pool_launch_ctx moe_cpu_pool_publish(
+     lctx.fallback_flag_dev = fb_flag_vram;
+     lctx.glu_op            = glu_op;
+     lctx.glu_limit         = glu_limit;
+-    lctx.has_l3_eligible   = up_desc.l3_eligible || (is_glu && gate_desc != nullptr && gate_desc->l3_eligible);
+-    lctx.has_l3_lanes      = (up_desc.l3_eligible && up_desc.cpu_ids_has_l3) ||
+-                             (is_glu && gate_desc != nullptr && gate_desc->l3_eligible && gate_desc->cpu_ids_has_l3);
++    lctx.has_l3_eligible   = op_has_l3_eligible;
++    lctx.has_l3_lanes      = op_has_l3_lanes;
+     return lctx;
+ }
+ 
+@@ -4439,6 +4472,160 @@ int moe_cpu_pool_v8_promote_max_experts_per_tok() {
+     return get_env_config().v8_promote_max_exp_per_tok;
+ }
+ 
++void moe_cpu_pool_v8_set_active_comm(bool active) {
++    g_v8_has_active_comm.store(active, std::memory_order_release);
++}
++
++bool moe_cpu_pool_v8_has_active_comm() {
++    return g_v8_has_active_comm.load(std::memory_order_acquire);
++}
++
++bool moe_cpu_pool_v8_graph_fault_latched(int device) {
++    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
++        return true;
++    }
++    return g_devs_ptr()[device].v8_graph_l3_fault_latched.load(std::memory_order_acquire);
++}
++
++bool moe_cpu_pool_v8_graph_capture_allowed(int device, bool has_active_comm) {
++    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
++        return false;
++    }
++    const bool sync_rescue_env = get_env_config().v8_sync_rescue;
++    const bool graph_latched   = g_devs_ptr()[device].v8_graph_l3_fault_latched.load(std::memory_order_acquire);
++    return moe_cpu_v8_graph_capture_allowed(sync_rescue_env, graph_latched, has_active_comm);
++}
++
++void moe_cpu_pool_v8_clear_pass_captured_l3(int device) {
++    moe_cpu_v8_tls_clear_pass_captured_l3<GGML_CUDA_MAX_DEVICES>(device);
++}
++
++bool moe_cpu_pool_v8_take_pass_captured_l3(int device) {
++    return moe_cpu_v8_tls_take_pass_captured_l3<GGML_CUDA_MAX_DEVICES>(device);
++}
++
++static void latch_and_isolate_graph_l3_fault(
++        moe_cpu_dev_state & st, int device, int n_slots, bool stream_err) {
++    st.v8_graph_l3_fault_latched.store(true, std::memory_order_release);
++    moe_cpu_pool_v8_latch_fault(device, stream_err ? "graph_l3_stream_err" : "graph_l3_fault");
++    for (int si = 0; si < n_slots && si < kMaxStreamSlots; ++si) {
++        moe_cpu_doorbell_page * page = st.slots[si].page_host_atomic.load(std::memory_order_acquire);
++        if (page != nullptr) {
++            const uint32_t ff = __atomic_load_n(&page->failed_flag, __ATOMIC_ACQUIRE);
++            const uint32_t ec = __atomic_load_n(&page->cpu_err_code, __ATOMIC_ACQUIRE);
++            const uint32_t fb = __atomic_load_n(&page->fallback_needed, __ATOMIC_ACQUIRE);
++            if (ff != 0u || ec != MOE_CPU_ERR_OK || fb == MOE_FB_HOST_RESCUE || stream_err) {
++                fault_stream_slot(st, device, si, /*only_if_failed_flag=*/false);
++            }
++        }
++    }
++    if (st.active.load(std::memory_order_acquire)) {
++        deactivate_device_atomic(st, device);
++    }
++    invalidate_device_graph(st, device, "v8_graph_l3_fault");
++}
++
++static bool any_slot_has_v8_graph_fault(moe_cpu_dev_state & st, int n_slots) noexcept {
++    for (int si = 0; si < n_slots && si < kMaxStreamSlots; ++si) {
++        if (st.slots[si].faulted.load(std::memory_order_acquire)) {
++            return true;
++        }
++        moe_cpu_doorbell_page * page = st.slots[si].page_host_atomic.load(std::memory_order_acquire);
++        if (page != nullptr) {
++            const uint32_t ff = __atomic_load_n(&page->failed_flag, __ATOMIC_ACQUIRE);
++            const uint32_t ec = __atomic_load_n(&page->cpu_err_code, __ATOMIC_ACQUIRE);
++            const uint32_t fb = __atomic_load_n(&page->fallback_needed, __ATOMIC_ACQUIRE);
++            if (ff != 0u || ec != MOE_CPU_ERR_OK || fb == MOE_FB_HOST_RESCUE) {
++                return true;
++            }
++        }
++    }
++    return false;
++}
++
++bool moe_cpu_pool_v8_poll_graph_fault_nonblocking(int device) {
++    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
++        return false;
++    }
++    moe_cpu_dev_state & st = g_devs_ptr()[device];
++    const int n_slots = st.n_stream_slots.load(std::memory_order_acquire);
++    if (!any_slot_has_v8_graph_fault(st, n_slots)) {
++        return false;
++    }
++    latch_and_isolate_graph_l3_fault(st, device, n_slots, /*stream_err=*/false);
++    return true;
++}
++
++bool moe_cpu_pool_v8_wait_and_check_graph_fault(int device, void * stream, void ** inout_done_event) {
++    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || stream == nullptr) {
++        return false;
++    }
++    moe_cpu_dev_state & st = g_devs_ptr()[device];
++    const cudaStream_t  s  = (cudaStream_t) stream;
++
++    int prev_dev = -1;
++    const bool had_dev = (cudaGetDevice(&prev_dev) == cudaSuccess);
++    const int phys_dev = ggml_cuda_get_physical_device(device);
++    if (phys_dev >= 0 && (!had_dev || prev_dev != phys_dev)) {
++        (void) cudaSetDevice(phys_dev);
++    }
++
++    // Caller-owned per-context lightweight event (cudaEventDisableTiming); created lazily on phys_dev.
++    cudaEvent_t ev = (inout_done_event != nullptr) ? (cudaEvent_t) (*inout_done_event) : nullptr;
++    if (inout_done_event != nullptr && ev == nullptr) {
++        cudaEvent_t created = nullptr;
++        if (cudaEventCreateWithFlags(&created, cudaEventDisableTiming) == cudaSuccess && created != nullptr) {
++            *inout_done_event = (void *) created;
++            ev = created;
++        } else {
++            (void) cudaGetLastError();
++        }
++    }
++
++    bool stream_err = false;
++    if (ev != nullptr && cudaEventRecord(ev, s) == cudaSuccess) {
++        stream_err = (cudaEventSynchronize(ev) != cudaSuccess);
++    } else {
++        (void) cudaGetLastError();
++        stream_err = (cudaStreamSynchronize(s) != cudaSuccess);
++    }
++    if (stream_err) {
++        (void) cudaGetLastError();
++    }
++    if (had_dev && phys_dev >= 0 && prev_dev != phys_dev) {
++        (void) cudaSetDevice(prev_dev);
++    }
++
++    const int n_slots = st.n_stream_slots.load(std::memory_order_acquire);
++    const bool faulted = stream_err || any_slot_has_v8_graph_fault(st, n_slots);
++    if (!faulted) {
++        return false;
++    }
++    latch_and_isolate_graph_l3_fault(st, device, n_slots, stream_err);
++    return true;
++}
++
++void moe_cpu_pool_v8_destroy_graph_event(int device, void * done_event) {
++    if (done_event == nullptr) {
++        return;
++    }
++    int prev_dev = -1;
++    const bool had_dev = (cudaGetDevice(&prev_dev) == cudaSuccess);
++    const int phys_dev = (device >= 0 && device < GGML_CUDA_MAX_DEVICES)
++        ? ggml_cuda_get_physical_device(device)
++        : -1;
++    if (phys_dev >= 0 && (!had_dev || prev_dev != phys_dev)) {
++        (void) cudaSetDevice(phys_dev);
++    }
++    cudaEvent_t ev = (cudaEvent_t) done_event;
++    (void) cudaEventSynchronize(ev);
++    (void) cudaEventDestroy(ev);
++    (void) cudaGetLastError();
++    if (had_dev && phys_dev >= 0 && prev_dev != phys_dev) {
++        (void) cudaSetDevice(prev_dev);
++    }
++}
++
+ static __global__ void moe_cpu_pool_v8_rescue_post_kernel(
+         const moe_cpu_doorbell_job * jobs,
+         const float *                raw_buf,
+@@ -4618,13 +4805,17 @@ bool moe_cpu_pool_v8_check_or_rescue(
+         cur_fb = (page != nullptr) ? __atomic_load_n(&page->fallback_needed, __ATOMIC_ACQUIRE) : MOE_FB_HOST_RESCUE;
+     }
+     const uint32_t cur_err    = (page != nullptr) ? __atomic_load_n(&page->cpu_err_code, __ATOMIC_ACQUIRE) : MOE_CPU_ERR_OK;
++    const uint32_t cur_failed = (page != nullptr) ? __atomic_load_n(&page->failed_flag, __ATOMIC_ACQUIRE) : 0u;
++    const uint32_t eff_fb     = (cur_fb != MOE_FB_NONE)
++        ? cur_fb
++        : (cur_failed != 0u ? MOE_FB_HOST_RESCUE : MOE_FB_NONE);
+     const bool     page_valid = (page != nullptr && lctx.doorbell_dev != nullptr && dst != nullptr && nrows_x > 0u);
+     const uint32_t page_op_id = (page != nullptr) ? page->op_id : 0u;
+     const uint32_t page_nj    = (page != nullptr) ? page->n_jobs : 0u;
+ 
+     const moe_cpu_v8_fault_action action = moe_cpu_v8_select_active_fault_action(
+             lctx.has_l3_lanes,
+-            cur_fb,
++            eff_fb,
+             cur_err,
+             page_valid,
+             page_op_id,
+@@ -4793,6 +4984,9 @@ void moe_cpu_pool_v8_rescue_dirty_l3(
+     if (is_glu && (gate_desc == nullptr || gate_desc->cpu_ids_dev == nullptr || gate_desc->host == nullptr)) {
+         return;
+     }
++    if (up_desc.n_slices != 1 || (is_glu && gate_desc->n_slices != 1)) {
++        return;
++    }
+     if (up_desc.device < 0 || up_desc.device >= GGML_CUDA_MAX_DEVICES) {
+         return;
+     }
+@@ -4971,6 +5165,7 @@ void moe_cpu_pool_v8_rescue_dirty_l3(
+     (void) cudaStreamSynchronize(s);
+     (void) cudaFree(jobs_dev);
+     (void) cudaFree(raw_dev);
++    moe_cpu_pool_v8_latch_fault(up_desc.device, "dirty_l3_rescue");
+     g_devs_ptr()[up_desc.device].stat_l3_host_rescues.fetch_add(1, std::memory_order_relaxed);
+     GGML_LOG_INFO("moe_cpu_pool: dev %d v8 dirty-l3 rescue recovered jobs=%u\n", up_desc.device, nj);
+ }
+@@ -5080,10 +5275,29 @@ void moe_cpu_pool_report() {
+             }
+         }
+     }
++    int64_t tot_l3_jobs       = 0;
++    int64_t tot_l3_prom_ok    = 0;
++    int64_t tot_l3_prom_1hit  = 0;
++    int64_t tot_l3_prom_bw    = 0;
++    int64_t tot_l3_rescues    = 0;
++    int     any_l3_latched    = 0;
++    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
++        tot_l3_jobs      += devs[d].stat_l3_inplace_jobs.load(std::memory_order_relaxed);
++        tot_l3_prom_ok   += devs[d].stat_l3_promote_ok.load(std::memory_order_relaxed);
++        tot_l3_prom_1hit += devs[d].stat_l3_promote_skip_1hit.load(std::memory_order_relaxed);
++        tot_l3_prom_bw   += devs[d].stat_l3_promote_skip_bw.load(std::memory_order_relaxed);
++        tot_l3_rescues   += devs[d].stat_l3_host_rescues.load(std::memory_order_relaxed);
++        if (devs[d].v8_l3_fault_latch.load(std::memory_order_acquire) ||
++            devs[d].v8_graph_l3_fault_latched.load(std::memory_order_acquire)) {
++            any_l3_latched = 1;
++        }
++    }
++    const bool has_v8_report = (tot_l3_jobs > 0 || tot_l3_prom_ok > 0 || tot_l3_prom_1hit > 0 ||
++                                tot_l3_prom_bw > 0 || tot_l3_rescues > 0 || any_l3_latched != 0);
+     const bool has_pregate = (tot_pregate_cfg > 0 || tot_pregate_admits > 0 ||
+                               tot_pregate_bench > 0 || tot_no_idle_yields > 0);
+     if (tot_jobs <= 0 && tot_timeouts <= 0 && tot_overflows <= 0 && tot_gpu_fb <= 0 &&
+-        tot_dirty_fb <= 0 && !has_pregate) {
++        tot_dirty_fb <= 0 && !has_pregate && !has_v8_report) {
+         return;
+     }
+     if (has_pregate) {
+@@ -5106,48 +5320,30 @@ void moe_cpu_pool_report() {
+                       (double) tot_l3_miss_bytes * kInvMiB,
+                       moe_cpu_pool_pregate_tier_name(rep_tier));
+     }
+-    if (tot_jobs <= 0 && tot_timeouts <= 0 && tot_overflows <= 0 && tot_gpu_fb <= 0 && tot_dirty_fb <= 0) {
+-        return;
+-    }
+-    const double  mib       = (double) tot_bytes / (1024.0 * 1024.0);
+-    const double  ms        = (double) tot_us / 1000.0;
+-    const double  gbs       = tot_us > 0 ? ((double) tot_bytes / ((double) tot_us * 1e-6)) / 1e9 : 0.0;
+-    const int64_t tot_reads = tot_l2_reads + tot_host_reads;
+-    const double  l2_pct    = tot_reads > 0 ? (100.0 * (double) tot_l2_reads / (double) tot_reads) : 0.0;
+-    GGML_LOG_INFO("moe_cpu_pool: batches=%lld jobs=%lld weight_read=%.1f MiB time=%.1f ms (%.1f GB/s) "
+-                  "l2_ram=%lld/%lld (%.1f%%) l2_only=%s pcie_frac_updates=%lld gpu_timeouts=%lld "
+-                  "gpu_overflows=%lld avx2=%s\n",
+-                  (long long) tot_batches, (long long) tot_jobs, mib, ms, gbs,
+-                  (long long) tot_l2_reads, (long long) tot_reads, l2_pct,
+-                  get_env_config().l2_only ? "on" : "off",
+-                  (long long) tot_updates, (long long) tot_timeouts, (long long) tot_overflows,
+-                  use_avx2_runtime() ? "yes" : "scalar");
+-    if (tot_fallbacks > 0 || tot_invalid > 0) {
+-        GGML_LOG_INFO("moe_cpu_pool: l2_fence_fallbacks=%lld graph_invalidations=%lld\n",
+-                      (long long) tot_fallbacks, (long long) tot_invalid);
+-    }
+-    if (tot_gpu_fb > 0 || tot_dirty_fb > 0) {
+-        GGML_LOG_INFO("moe_cpu_pool: gpu_fallbacks=%lld dirty_fallbacks=%lld\n",
+-                      (long long) tot_gpu_fb, (long long) tot_dirty_fb);
+-    }
+-    int64_t tot_l3_jobs       = 0;
+-    int64_t tot_l3_prom_ok    = 0;
+-    int64_t tot_l3_prom_1hit  = 0;
+-    int64_t tot_l3_prom_bw    = 0;
+-    int64_t tot_l3_rescues    = 0;
+-    int     any_l3_latched    = 0;
+-    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
+-        tot_l3_jobs      += devs[d].stat_l3_inplace_jobs.load(std::memory_order_relaxed);
+-        tot_l3_prom_ok   += devs[d].stat_l3_promote_ok.load(std::memory_order_relaxed);
+-        tot_l3_prom_1hit += devs[d].stat_l3_promote_skip_1hit.load(std::memory_order_relaxed);
+-        tot_l3_prom_bw   += devs[d].stat_l3_promote_skip_bw.load(std::memory_order_relaxed);
+-        tot_l3_rescues   += devs[d].stat_l3_host_rescues.load(std::memory_order_relaxed);
+-        if (devs[d].v8_l3_fault_latch.load(std::memory_order_acquire)) {
+-            any_l3_latched = 1;
+-        }
+-    }
+-    if (tot_l3_jobs > 0 || tot_l3_prom_ok > 0 || tot_l3_prom_1hit > 0 ||
+-        tot_l3_prom_bw > 0 || tot_l3_rescues > 0 || any_l3_latched != 0) {
++    if (tot_jobs > 0 || tot_timeouts > 0 || tot_overflows > 0 || tot_gpu_fb > 0 || tot_dirty_fb > 0) {
++        const double  mib       = (double) tot_bytes / (1024.0 * 1024.0);
++        const double  ms        = (double) tot_us / 1000.0;
++        const double  gbs       = tot_us > 0 ? ((double) tot_bytes / ((double) tot_us * 1e-6)) / 1e9 : 0.0;
++        const int64_t tot_reads = tot_l2_reads + tot_host_reads;
++        const double  l2_pct    = tot_reads > 0 ? (100.0 * (double) tot_l2_reads / (double) tot_reads) : 0.0;
++        GGML_LOG_INFO("moe_cpu_pool: batches=%lld jobs=%lld weight_read=%.1f MiB time=%.1f ms (%.1f GB/s) "
++                      "l2_ram=%lld/%lld (%.1f%%) l2_only=%s pcie_frac_updates=%lld gpu_timeouts=%lld "
++                      "gpu_overflows=%lld avx2=%s\n",
++                      (long long) tot_batches, (long long) tot_jobs, mib, ms, gbs,
++                      (long long) tot_l2_reads, (long long) tot_reads, l2_pct,
++                      get_env_config().l2_only ? "on" : "off",
++                      (long long) tot_updates, (long long) tot_timeouts, (long long) tot_overflows,
++                      use_avx2_runtime() ? "yes" : "scalar");
++        if (tot_fallbacks > 0 || tot_invalid > 0) {
++            GGML_LOG_INFO("moe_cpu_pool: l2_fence_fallbacks=%lld graph_invalidations=%lld\n",
++                          (long long) tot_fallbacks, (long long) tot_invalid);
++        }
++        if (tot_gpu_fb > 0 || tot_dirty_fb > 0) {
++            GGML_LOG_INFO("moe_cpu_pool: gpu_fallbacks=%lld dirty_fallbacks=%lld\n",
++                          (long long) tot_gpu_fb, (long long) tot_dirty_fb);
++        }
++    }
++    if (has_v8_report) {
+         GGML_LOG_INFO("moe_cpu_pool: v8 l3_inplace_jobs=%lld l3_promote_ok=%lld "
+                       "l3_promote_skip_1hit=%lld l3_promote_skip_bw=%lld "
+                       "l3_host_rescues=%lld l3_fault_latched=%d\n",
+diff --git a/ggml/src/ggml-cuda/moe-cpu-pool.h b/ggml/src/ggml-cuda/moe-cpu-pool.h
+index 95eae9c..6edee09 100644
+--- a/ggml/src/ggml-cuda/moe-cpu-pool.h
++++ b/ggml/src/ggml-cuda/moe-cpu-pool.h
+@@ -305,6 +305,17 @@ void   moe_cpu_pool_v8_latch_fault(int device, const char * reason);
+ double moe_cpu_pool_v8_promote_max_gbps();
+ int    moe_cpu_pool_v8_promote_max_experts_per_tok();
+ 
++// v8 Mode B -> Mode A graph policy gate, per-thread fork/join capture-pass L3 tracking, and fault checks.
++void   moe_cpu_pool_v8_set_active_comm(bool active);
++bool   moe_cpu_pool_v8_has_active_comm();
++bool   moe_cpu_pool_v8_graph_fault_latched(int device);
++bool   moe_cpu_pool_v8_graph_capture_allowed(int device, bool has_active_comm);
++void   moe_cpu_pool_v8_clear_pass_captured_l3(int device);
++bool   moe_cpu_pool_v8_take_pass_captured_l3(int device);
++bool   moe_cpu_pool_v8_poll_graph_fault_nonblocking(int device);
++bool   moe_cpu_pool_v8_wait_and_check_graph_fault(int device, void * stream, void ** inout_done_event = nullptr);
++void   moe_cpu_pool_v8_destroy_graph_event(int device, void * done_event);
++
+ // v8 post-wait check / Host Sync-Rescue (zero extra sync on pure L2 ops with has_l3_lanes == false;
+ // on actual L3-delegated ops, always verifies at the same safety point and executes 0-ULP rescue on
+ // fault even under default MOE_CPU_V8_SYNC_RESCUE=0). Returns true if healthy or rescued via doorbell
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index 44aa607..32f41d0 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -14044,6 +14044,33 @@ bool moe_cache_ready() {
+ // be baked into a replayed graph.  Decline capture and let this pass run directly so the repair happens
+ // outside a capture.  Only promises already broken count -- a healthy promise is honoured in place.
+ bool moe_cache_capture_safe(int device, const struct ggml_cgraph * cgraph) {
++    // v8 Mode A gate: disallow graph capture/replay on MoE splits when SYNC_RESCUE=1,
++    // graph_l3_fault_latched=1, or multi-GPU comm is active and this device has L3 tables.
++    if (!moe_cpu_pool_v8_graph_capture_allowed(device, moe_cpu_pool_v8_has_active_comm())) {
++        bool cgraph_has_moe = false;
++        if (cgraph != nullptr) {
++            for (int n = 0; n < cgraph->n_nodes; ++n) {
++                if (cgraph->nodes[n] != nullptr && cgraph->nodes[n]->op == GGML_OP_MUL_MAT_ID) {
++                    cgraph_has_moe = true;
++                    break;
++                }
++            }
++        }
++        if (cgraph_has_moe) {
++            if (moe_cpu_pool_v8_graph_fault_latched(device)) {
++                return false;
++            }
++            std::lock_guard<std::mutex> lock(g_mutex);
++            for (const table_t & t : g_tables) {
++                if (t.device != device) {
++                    continue;
++                }
++                if (t.cpu_ids_has_l3 || table_v8_l3_eligible_locked(t, /*is_capturing=*/false)) {
++                    return false;
++                }
++            }
++        }
++    }
+     if (!moe_cache_has_pending_promises()) {
+         return true;
+     }
+diff --git a/tests/test-moe-cpu-pool-v8.cpp b/tests/test-moe-cpu-pool-v8.cpp
+index 362de32..15f90b7 100644
+--- a/tests/test-moe-cpu-pool-v8.cpp
++++ b/tests/test-moe-cpu-pool-v8.cpp
+@@ -1,5 +1,6 @@
+-// Offline pure-C++17 Release unit test + 13 falsification negative controls for v8
+-// (L3 In-Place CPU Execution + Compute-Overlap Async L3->L2 Promotion).
++// Offline pure-C++17 Release unit test + 25 falsification negative controls for v8
++// (L3 In-Place CPU Execution, publish-overflow hardening, Mode B->A graph fallback, deferred pass-end check,
++//  post-latch dirty rescue, per-stream isolation, fork/join capture, rollback, eval-callback, and side-table cleanup).
+ // Zero CUDA/HIP/GGML runtime dependencies; exercises exact production logic in moe-cpu-pool-plan.h.
+ 
+ #include "../ggml/src/ggml-cuda/moe-cpu-pool-plan.h"
+@@ -10,6 +11,7 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <string>
++#include <thread>
+ #include <vector>
+ 
+ namespace {
+@@ -38,9 +40,21 @@ struct falsify_flags {
+     bool dual_gpu_partial_promote = false;
+     bool graph_l3_leak            = false;
+     bool nslices_leak             = false;
+-    bool thrash_filter            = false;
+-    bool active_rescue            = false;
+-    bool pure_l2_dirty_sync       = false;
++    bool thrash_filter               = false;
++    bool active_rescue               = false;
++    bool pure_l2_dirty_sync          = false;
++    bool publish_fault_fb            = false;
++    bool active_cold_fb_on_l3        = false;
++    bool graph_capture_gate          = false;
++    bool graph_fault_recurrent_abort = false;
++    bool graph_fault_kv_replay       = false;
++    bool deferred_check_mode         = false;
++    bool latched_pure_l3_dirty       = false;
++    bool cross_stream_scope          = false;
++    bool eval_callback_defer         = false;
++    bool graph_sidetable_cleanup     = false;
++    bool multistream_fork_capture    = false;
++    bool scope_ctor_rollback         = false;
+ };
+ 
+ static void test_sentinel_and_fallback_gates(const falsify_flags & f) {
+@@ -434,17 +448,19 @@ static void test_partition_and_v8_config() {
+ 
+     // v8 config parsing defaults and overrides.
+     moe_cpu_pool_config cfg{};
+-    moe_cpu_pool_parse_v8_config(cfg, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
++    moe_cpu_pool_parse_v8_config(cfg, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+     CHECK(cfg.v8_l3_inplace);
+     CHECK(cfg.v8_promote);
++    CHECK(!cfg.v8_sync_rescue);
+     CHECK(cfg.v8_promote_max_gbps == 8.0);
+     CHECK(cfg.v8_promote_max_exp_per_tok == 4);
+     CHECK(cfg.pregate_v8_l3_min_mib_per_tok == 8.0);
+     CHECK(cfg.pregate_v8_l3_excess_mib == 512.0);
+ 
+-    moe_cpu_pool_parse_v8_config(cfg, "0", "off", "12.5", "6", "4.0", "256.0");
++    moe_cpu_pool_parse_v8_config(cfg, "0", "off", "12.5", "6", "4.0", "256.0", "1");
+     CHECK(!cfg.v8_l3_inplace);
+     CHECK(!cfg.v8_promote);
++    CHECK(cfg.v8_sync_rescue);
+     CHECK(cfg.v8_promote_max_gbps == 12.5);
+     CHECK(cfg.v8_promote_max_exp_per_tok == 6);
+     CHECK(cfg.pregate_v8_l3_min_mib_per_tok == 4.0);
+@@ -524,6 +540,47 @@ static void test_active_l3_fault_rescue(const falsify_flags & f) {
+               /*page_valid=*/true, /*page_op_id=*/7u, /*lctx_op_id=*/7u,
+               MOE_CPU_POOL_MAX_JOBS + 1u);
+     CHECK(act_ovf_jobs == MOE_V8_FAULT_ACTION_RESCUE_VIA_DIRTY_L3);
++
++    // Publish-time overflow on L3-delegated op where loop breaks at nj == 0 before scanning
++    // any L3 lane (lane_saw_l3 == false, op_has_l3_lanes == true) MUST emit MOE_FB_HOST_RESCUE (2u),
++    // never MOE_FB_GPU_COLD (1u). --falsify-v8-publish-fault-fb simulates the old bug.
++    CHECK(moe_cpu_v8_publish_fault_fb(/*lane_saw_l3=*/false) == MOE_FB_GPU_COLD);
++    CHECK(moe_cpu_v8_publish_fault_fb(/*lane_saw_l3=*/true)  == MOE_FB_HOST_RESCUE);
++    CHECK(moe_cpu_v8_publish_fault_fb(/*lane_saw_l3=*/false, /*op_has_l3_lanes=*/false) == MOE_FB_GPU_COLD);
++    CHECK(moe_cpu_v8_publish_fault_fb(/*lane_saw_l3=*/true,  /*op_has_l3_lanes=*/false) == MOE_FB_HOST_RESCUE);
++    CHECK(moe_cpu_v8_publish_fault_fb(/*lane_saw_l3=*/true,  /*op_has_l3_lanes=*/true)  == MOE_FB_HOST_RESCUE);
++    const uint32_t pub_ovf_fb = f.publish_fault_fb
++        ? MOE_FB_GPU_COLD
++        : moe_cpu_v8_publish_fault_fb(/*lane_saw_l3=*/false, /*op_has_l3_lanes=*/true);
++    CHECK(pub_ovf_fb == MOE_FB_HOST_RESCUE);
++    CHECK(!moe_cpu_v8_gpu_fallback_allowed(pub_ovf_fb));
++
++    // Defense-in-depth: even if cur_fb == MOE_FB_GPU_COLD (1u) or any non-zero reserved value
++    // arrives on an active L3-delegated op with cur_err == OK and page_n_jobs == 0, host MUST select
++    // RESCUE_VIA_DIRTY_L3 (never ACTION_NONE). --falsify-v8-active-cold-fb-on-l3 simulates the old bug.
++    const moe_cpu_v8_fault_action act_cold_on_l3_dirty = f.active_cold_fb_on_l3
++        ? MOE_V8_FAULT_ACTION_NONE
++        : moe_cpu_v8_select_active_fault_action(
++              /*has_l3_lanes=*/true,
++              MOE_FB_GPU_COLD, MOE_CPU_ERR_OK,
++              /*page_valid=*/true, /*page_op_id=*/7u, /*lctx_op_id=*/7u, /*page_n_jobs=*/0u);
++    CHECK(act_cold_on_l3_dirty == MOE_V8_FAULT_ACTION_RESCUE_VIA_DIRTY_L3);
++
++    const moe_cpu_v8_fault_action act_cold_on_l3_page = f.active_cold_fb_on_l3
++        ? MOE_V8_FAULT_ACTION_NONE
++        : moe_cpu_v8_select_active_fault_action(
++              /*has_l3_lanes=*/true,
++              MOE_FB_GPU_COLD, MOE_CPU_ERR_OK,
++              /*page_valid=*/true, /*page_op_id=*/7u, /*lctx_op_id=*/7u, /*page_n_jobs=*/2u);
++    CHECK(act_cold_on_l3_page == MOE_V8_FAULT_ACTION_RESCUE_VIA_PAGE);
++
++    const moe_cpu_v8_fault_action act_reserved_fb_on_l3 = f.active_cold_fb_on_l3
++        ? MOE_V8_FAULT_ACTION_NONE
++        : moe_cpu_v8_select_active_fault_action(
++              /*has_l3_lanes=*/true,
++              /*cur_fb=*/3u, MOE_CPU_ERR_OK,
++              /*page_valid=*/true, /*page_op_id=*/7u, /*lctx_op_id=*/7u, /*page_n_jobs=*/0u);
++    CHECK(act_reserved_fb_on_l3 == MOE_V8_FAULT_ACTION_RESCUE_VIA_DIRTY_L3);
+ }
+ 
+ static void test_dirty_l3_rescue_gate(const falsify_flags & f) {
+@@ -573,6 +630,332 @@ static void test_dirty_l3_rescue_gate(const falsify_flags & f) {
+               /*v8_l3_enabled=*/true));
+ }
+ 
++static void test_graph_mode_b_to_a_and_deferred_check(const falsify_flags & f) {
++    // Mode B allowed only when sync_rescue=0, graph_l3_fault_latched=0, and has_active_comm=0.
++    CHECK(moe_cpu_v8_graph_capture_allowed(/*sync_rescue_env=*/false, /*graph_l3_fault_latched=*/false, /*has_active_comm=*/false));
++
++    // Gate 1: SYNC_RESCUE=1 forbids L3 in HIP/CUDA Graph (--falsify-v8-graph-capture-gate).
++    const bool gate_sync = f.graph_capture_gate
++        ? true
++        : moe_cpu_v8_graph_capture_allowed(/*sync_rescue_env=*/true, false, false);
++    CHECK(!gate_sync);
++
++    // Gate 2: graph_l3_fault_latched=1 forbids L3 in HIP/CUDA Graph permanently.
++    const bool gate_latched = f.graph_capture_gate
++        ? true
++        : moe_cpu_v8_graph_capture_allowed(false, /*graph_l3_fault_latched=*/true, false);
++    CHECK(!gate_latched);
++
++    // Gate 3: has_active_comm=1 (-sm tensor cross-GPU AR) forbids L3 in HIP/CUDA Graph to prevent deadlock.
++    const bool gate_comm = f.graph_capture_gate
++        ? true
++        : moe_cpu_v8_graph_capture_allowed(false, false, /*has_active_comm=*/true);
++    CHECK(!gate_comm);
++    CHECK(!moe_cpu_v8_graph_capture_allowed(true, true, true));
++
++    // Branch 1: graph with in-place recurrent state (GDN/SSM/RWKV) MUST fail loud & abort
++    // (--falsify-v8-graph-fault-recurrent-abort).
++    const moe_cpu_v8_graph_recovery_action rec_recurrent = f.graph_fault_recurrent_abort
++        ? MOE_V8_GRAPH_RECOVERY_REPLAY_EAGER
++        : moe_cpu_v8_select_graph_fault_recovery(/*has_inplace_recurrent_state=*/true);
++    CHECK(rec_recurrent == MOE_V8_GRAPH_RECOVERY_FAIL_LOUD_ABORT);
++
++    // Branch 2: pure KV-only Transformer MUST replay once eagerly AND permanently latch Mode A
++    // (--falsify-v8-graph-fault-kv-replay).
++    const moe_cpu_v8_graph_recovery_action rec_kv = f.graph_fault_kv_replay
++        ? MOE_V8_GRAPH_RECOVERY_FAIL_LOUD_ABORT
++        : moe_cpu_v8_select_graph_fault_recovery(/*has_inplace_recurrent_state=*/false);
++    CHECK(rec_kv == MOE_V8_GRAPH_RECOVERY_REPLAY_EAGER);
++    const bool post_fault_graph_allowed = f.graph_fault_kv_replay
++        ? true
++        : moe_cpu_v8_graph_capture_allowed(/*sync_rescue_env=*/false, /*graph_l3_fault_latched=*/true, /*has_active_comm=*/false);
++    CHECK(!post_fault_graph_allowed);
++
++    // Deferred pass-end check mode selector (--falsify-v8-deferred-check-mode):
++    // - No v8 L3 ops in graph -> NONE (regardless of defer flag)
++    // - v8 L3 ops + single-split/direct (defer=false) -> IMMEDIATE_SYNC
++    // - v8 L3 ops + multi-split pass (defer=true) -> DEFERRED_POLL (zero per-split GPU sync)
++    CHECK(moe_cpu_v8_select_graph_check_mode(/*graph_has_v8_l3_ops=*/false, /*defer_to_pass_end=*/false) == MOE_V8_GRAPH_CHECK_NONE);
++    CHECK(moe_cpu_v8_select_graph_check_mode(/*graph_has_v8_l3_ops=*/false, /*defer_to_pass_end=*/true)  == MOE_V8_GRAPH_CHECK_NONE);
++    CHECK(moe_cpu_v8_select_graph_check_mode(/*graph_has_v8_l3_ops=*/true,  /*defer_to_pass_end=*/false) == MOE_V8_GRAPH_CHECK_IMMEDIATE_SYNC);
++    const moe_cpu_v8_graph_check_mode deferred_mode = f.deferred_check_mode
++        ? MOE_V8_GRAPH_CHECK_IMMEDIATE_SYNC
++        : moe_cpu_v8_select_graph_check_mode(/*graph_has_v8_l3_ops=*/true, /*defer_to_pass_end=*/true);
++    CHECK(deferred_mode == MOE_V8_GRAPH_CHECK_DEFERRED_POLL);
++}
++
++static void test_latched_pure_l3_dirty_rescue(const falsify_flags & f) {
++    // Pre-staged pure-L3 dirty table (no GPU cold_base) MUST still run host dirty rescue
++    // even after an earlier op on the same device latched v8_l3_fault_latch (flipping l3_eligible to false).
++    moe_cpu_v8_l3_elig_in latched_in{};
++    latched_in.v8_l3_enabled      = true;
++    latched_in.v8_fault_latched   = true;
++    latched_in.is_dio             = false;
++    latched_in.is_graph_capturing = false;
++    latched_in.layout_ok          = true;
++    latched_in.has_host_ptr       = true;
++    latched_in.host_bytes         = 4096u * 1024u;
++    latched_in.n_experts          = 128;
++    latched_in.pool_slots         = 64;
++    latched_in.n_slices           = 1;
++    latched_in.qtype              = MOE_CPU_QTYPE_Q4_K;
++    const bool post_latch_elig = moe_cpu_v8_table_l3_eligible(latched_in);
++    CHECK(!post_latch_elig);
++
++    // Single-table path (expect_glu == false) with l3_eligible == false and staged_has_l3 == true.
++    const bool single_rescue = f.latched_pure_l3_dirty
++        ? post_latch_elig
++        : moe_cpu_v8_should_run_no_cold_base_dirty_rescue(
++              /*have_up=*/true, /*up_has_host=*/true,
++              /*expect_glu=*/false, /*have_gate=*/false, /*gate_has_host=*/false,
++              /*staged_has_l3=*/true, /*have_fb_ids=*/true, /*v8_l3_enabled=*/true);
++    CHECK(single_rescue);
++
++    // Fused up/gate GLU path (expect_glu == true) with both tables post-latch (l3_eligible == false).
++    const bool glu_rescue = f.latched_pure_l3_dirty
++        ? post_latch_elig
++        : moe_cpu_v8_should_run_no_cold_base_dirty_rescue(
++              /*have_up=*/true, /*up_has_host=*/true,
++              /*expect_glu=*/true, /*have_gate=*/true, /*gate_has_host=*/true,
++              /*staged_has_l3=*/true, /*have_fb_ids=*/true, /*v8_l3_enabled=*/true);
++    CHECK(glu_rescue);
++
++    // Negative gates: missing gate host on GLU, pure L2 (staged_has_l3=false), missing fb_ids, or v8 disabled.
++    CHECK(!moe_cpu_v8_should_run_no_cold_base_dirty_rescue(true, true, true, true, false, true, true, true));
++    CHECK(!moe_cpu_v8_should_run_no_cold_base_dirty_rescue(true, true, true, false, false, true, true, true));
++    CHECK(!moe_cpu_v8_should_run_no_cold_base_dirty_rescue(true, true, false, false, false, false, true, true));
++    CHECK(!moe_cpu_v8_should_run_no_cold_base_dirty_rescue(true, true, false, false, false, true, false, true));
++    CHECK(!moe_cpu_v8_should_run_no_cold_base_dirty_rescue(true, true, false, false, false, true, true, false));
++    CHECK(!moe_cpu_v8_should_run_no_cold_base_dirty_rescue(true, false, false, false, false, true, true, true));
++}
++
++static void test_cross_stream_fault_scope_isolation(const falsify_flags & f) {
++    // Two distinct contexts/streams A and B on the same device MUST maintain strictly isolated
++    // defer_depth and unverified_l3 ownership.
++    moe_cpu_v8_stream_fault_scope_tracker<16> tr{};
++    tr.reset();
++    constexpr uint64_t kCtxA = 0x1001ull;
++    constexpr uint64_t kCtxB = 0x2002ull;
++
++    // Case 1: Context A submits an L3 graph in deferred mode; Context B finishes its own scope with no L3 graph.
++    // Context B MUST NOT consume Context A's unverified_l3 flag.
++    CHECK(tr.set_defer(kCtxA, true));
++    CHECK(tr.is_deferred(kCtxA));
++    CHECK(!tr.is_deferred(kCtxB));
++    CHECK(tr.mark_unverified(kCtxA));
++
++    CHECK(tr.set_defer(kCtxB, true));
++    CHECK(tr.set_defer(kCtxB, false));
++    const bool b_stole_a = f.cross_stream_scope ? tr.consume_unverified(kCtxA) : tr.consume_unverified(kCtxB);
++    CHECK(!b_stole_a);
++    CHECK(tr.consume_unverified(kCtxA));
++    CHECK(!tr.consume_unverified(kCtxA));
++    CHECK(tr.set_defer(kCtxA, false));
++    CHECK(!tr.is_deferred(kCtxA));
++
++    // Case 2: Context B is in deferred mode; Context A executes a direct/single-split graph without a scope.
++    // Context B's defer_depth MUST NOT force Context A into deferred mode.
++    CHECK(tr.set_defer(kCtxB, true));
++    const bool a_deferred = f.cross_stream_scope ? tr.is_deferred(kCtxB) : tr.is_deferred(kCtxA);
++    CHECK(!a_deferred);
++    CHECK(moe_cpu_v8_select_graph_check_mode(/*graph_has_v8_l3_ops=*/true, a_deferred)
++          == MOE_V8_GRAPH_CHECK_IMMEDIATE_SYNC);
++    CHECK(moe_cpu_v8_select_graph_check_mode(/*graph_has_v8_l3_ops=*/true, tr.is_deferred(kCtxB))
++          == MOE_V8_GRAPH_CHECK_DEFERRED_POLL);
++
++    // Case 3: Nested defer depth balance and context teardown cleanup.
++    CHECK(tr.set_defer(kCtxB, true));
++    CHECK(tr.set_defer(kCtxB, false));
++    CHECK(tr.is_deferred(kCtxB));
++    CHECK(tr.mark_unverified(kCtxA));
++    tr.erase_ctx(kCtxB);
++    CHECK(!tr.is_deferred(kCtxB));
++    CHECK(tr.consume_unverified(kCtxA));
++    tr.erase_ctx(kCtxA);
++}
++
++static void test_eval_callback_disables_deferred_mode(const falsify_flags & f) {
++    // When sched->callback_eval != nullptr, deferred mode MUST NOT be used so faults are detected
++    // synchronously before callback_eval(t, false, ...) can observe the tensor.
++    const moe_cpu_v8_graph_check_mode cb_mode = f.eval_callback_defer
++        ? MOE_V8_GRAPH_CHECK_DEFERRED_POLL
++        : moe_cpu_v8_select_graph_check_mode(
++              /*graph_has_v8_l3_ops=*/true,
++              /*defer_to_pass_end=*/true,
++              /*has_eval_callback=*/true);
++    CHECK(cb_mode == MOE_V8_GRAPH_CHECK_IMMEDIATE_SYNC);
++
++    // Normal multi-split / paired path (has_eval_callback == false) remains deferred.
++    CHECK(moe_cpu_v8_select_graph_check_mode(true, true, false)  == MOE_V8_GRAPH_CHECK_DEFERRED_POLL);
++    // Non-L3 graph with eval callback still requires no extra check.
++    CHECK(moe_cpu_v8_select_graph_check_mode(false, true, true)  == MOE_V8_GRAPH_CHECK_NONE);
++    CHECK(moe_cpu_v8_select_graph_check_mode(true, false, true)  == MOE_V8_GRAPH_CHECK_IMMEDIATE_SYNC);
++}
++
++static void test_graph_sidetable_cleanup(const falsify_flags & f) {
++    // Both invalidate_cuda_graphs() (clear_all) and instantiate OOM retry (erase_others)
++    // MUST remove destroyed graph entries from g_v8_l3_graphs, with and without pointer reuse.
++    moe_cpu_v8_graph_l3_sidetable_model<32> tbl{};
++    tbl.reset();
++    constexpr uintptr_t kG1 = 0x10000u;
++    constexpr uintptr_t kG2 = 0x20000u;
++    constexpr uintptr_t kG3 = 0x30000u;
++    constexpr uintptr_t kG4 = 0x40000u;
++    const uintptr_t all3[3] = { kG1, kG2, kG3 };
++
++    // Path 1: invalidate_cuda_graphs() clears all cached graphs.
++    tbl.set(kG1, true);
++    tbl.set(kG3, true);
++    CHECK(tbl.active_count() == 2);
++    if (!f.graph_sidetable_cleanup) {
++        tbl.clear_all(all3, 3);
++    }
++    CHECK(tbl.active_count() == 0);
++    CHECK(!tbl.has(kG1));
++    CHECK(!tbl.has(kG3));
++    // Non-reused allocation address kG4 after clear.
++    CHECK(!tbl.has(kG4));
++    tbl.set(kG4, true);
++    CHECK(tbl.active_count() == 1);
++    tbl.set(kG4, false);
++    CHECK(tbl.active_count() == 0);
++    // Reused allocation address kG1 after clear.
++    CHECK(!tbl.has(kG1));
++    tbl.set(kG1, true);
++    CHECK(tbl.active_count() == 1);
++    tbl.set(kG1, false);
++    CHECK(tbl.active_count() == 0);
++
++    // Path 2: graph instantiate OOM retry erases all graphs except the active one.
++    tbl.set(kG1, true);
++    tbl.set(kG2, true);
++    CHECK(tbl.active_count() == 2);
++    if (!f.graph_sidetable_cleanup) {
++        tbl.erase_others(all3, 3, /*keep_ptr=*/kG2);
++    }
++    CHECK(tbl.active_count() == 1);
++    CHECK(!tbl.has(kG1));
++    CHECK(tbl.has(kG2));
++
++    // OOM retry keeping a non-L3 graph restores active_count to 0.
++    if (!f.graph_sidetable_cleanup) {
++        tbl.erase_others(all3, 3, /*keep_ptr=*/kG3);
++    }
++    CHECK(tbl.active_count() == 0);
++    CHECK(!tbl.has(kG2));
++}
++
++static void test_multistream_fork_capture_and_ctor_rollback(const falsify_flags & f) {
++    // Same-context multi-stream fork/join capture exercising the production TLS helpers
++    // (moe_cpu_v8_tls_clear_pass_captured_l3 / moe_cpu_v8_tls_note_capture_publish /
++    //  moe_cpu_v8_tls_take_pass_captured_l3) across distinct main/branch stream handles and a real
++    // concurrent OS thread capturing on the same device:
++    //   - Thread A starts capture on main_stream (0x1000), forks to branch_stream (0x2000) where
++    //     the sole L3 publish runs, then joins back to main_stream before end-capture.
++    //   - While Thread A's branch-stream mark is live, Thread B concurrently captures on the SAME
++    //     device 0 (stream 0x3000) with no L3 ops; Thread B MUST observe captured_l3=false and
++    //     MUST NOT clobber Thread A's TLS state.
++    //   - Under --falsify-v8-multistream-fork-capture, simulate the pre-fix per-stream keying bug
++    //     (marking (dev, branch_stream) while taking (dev, main_stream)), which loses the sole
++    //     branch-stream L3 publish and fails CHECK(graph_has_l3).
++    constexpr uintptr_t kMainStream   = 0x1000u;
++    constexpr uintptr_t kBranchStream = 0x2000u;
++    constexpr uintptr_t kOtherStream  = 0x3000u;
++
++    moe_cpu_v8_tls_clear_pass_captured_l3(0, kMainStream);
++    // Non-capturing publish on branch stream must NOT set the capture bit.
++    moe_cpu_v8_tls_note_capture_publish(0, kBranchStream, /*capturing=*/false, /*publish_l3=*/true);
++    CHECK(!moe_cpu_v8_tls_take_pass_captured_l3(0, kMainStream));
++
++    // Begin multi-stream fork/join capture on Thread A (device 0).
++    moe_cpu_v8_tls_clear_pass_captured_l3(0, kMainStream);
++    bool broken_per_stream_mark_on_main = false;
++    if (f.multistream_fork_capture) {
++        // Pre-fix bug: mark keyed by branch_stream (0x2000), take queries main_stream (0x1000).
++        uintptr_t marked_stream = kBranchStream;
++        broken_per_stream_mark_on_main = (marked_stream == kMainStream);
++    } else {
++        // Production TLS path: branch_stream publishes the sole L3 op during capture.
++        moe_cpu_v8_tls_note_capture_publish(0, kBranchStream, /*capturing=*/true, /*publish_l3=*/true);
++    }
++
++    // Real concurrent capture on a second OS thread targeting the SAME device 0.
++    std::atomic<int> phase{0};
++    bool thread_b_saw_before_clear = true;
++    bool thread_b_has_l3           = true;
++    std::thread thread_b([&]() {
++        while (phase.load(std::memory_order_acquire) < 1) {
++            std::this_thread::yield();
++        }
++        // Thread B starts with a clean TLS slot on device 0 (zero leak from Thread A).
++        thread_b_saw_before_clear = moe_cpu_v8_tls_take_pass_captured_l3(0, kOtherStream);
++        // Thread B runs its own clear -> non-L3 publish -> take on device 0.
++        moe_cpu_v8_tls_clear_pass_captured_l3(0, kOtherStream);
++        moe_cpu_v8_tls_note_capture_publish(0, kOtherStream, /*capturing=*/true, /*publish_l3=*/false);
++        thread_b_has_l3 = moe_cpu_v8_tls_take_pass_captured_l3(0, kOtherStream);
++        phase.store(2, std::memory_order_release);
++    });
++    phase.store(1, std::memory_order_release);
++    while (phase.load(std::memory_order_acquire) < 2) {
++        std::this_thread::yield();
++    }
++    thread_b.join();
++
++    CHECK(!thread_b_saw_before_clear);
++    CHECK(!thread_b_has_l3);
++    CHECK(moe_cpu_v8_select_graph_check_mode(thread_b_has_l3, /*defer=*/false, /*cb=*/false) ==
++          MOE_V8_GRAPH_CHECK_NONE);
++
++    // Branch joins back to main_stream on Thread A; end-capture consumes the L3 bit.
++    const bool graph_has_l3 = f.multistream_fork_capture
++        ? broken_per_stream_mark_on_main
++        : moe_cpu_v8_tls_take_pass_captured_l3(0, kMainStream);
++    CHECK(graph_has_l3);
++    CHECK(!moe_cpu_v8_tls_take_pass_captured_l3(0, kMainStream));  // cleared after take
++    CHECK(moe_cpu_v8_select_graph_check_mode(graph_has_l3, /*defer=*/false, /*cb=*/false) ==
++          MOE_V8_GRAPH_CHECK_IMMEDIATE_SYNC);
++    CHECK(moe_cpu_v8_select_graph_check_mode(graph_has_l3, /*defer=*/true, /*cb=*/false) ==
++          MOE_V8_GRAPH_CHECK_DEFERRED_POLL);
++    // Out-of-range device ids remain safely ignored on production TLS helpers.
++    moe_cpu_v8_tls_note_capture_publish(-1, kBranchStream, true, true);
++    moe_cpu_v8_tls_note_capture_publish(16, kBranchStream, true, true);
++    CHECK(!moe_cpu_v8_tls_take_pass_captured_l3(-1, kMainStream));
++    CHECK(!moe_cpu_v8_tls_take_pass_captured_l3(16, kMainStream));
++
++    // Scope constructor exception rollback: 2 backends, backend 0 arms cleanly, backend 1 fails
++    // (simulating std::bad_alloc during unordered_map insertion). Backend 0's defer_depth MUST
++    // roll back to 0 so subsequent direct / single-split / callback runs get IMMEDIATE_SYNC.
++    moe_cpu_v8_stream_fault_scope_tracker<16> tr{};
++    tr.reset();
++    const uint64_t backends[2] = { 0xA001ull, 0xB002ull };
++    bool armed_ok = false;
++    if (f.scope_ctor_rollback) {
++        // Broken behavior: arm backend 0 and fail on backend 1 without rolling back backend 0.
++        (void) tr.set_defer(backends[0], true);
++        armed_ok = false;
++    } else {
++        armed_ok = moe_cpu_v8_arm_scope_all_or_rollback(
++            tr, backends, 2, [](size_t idx) { return idx == 1; });
++    }
++    CHECK(!armed_ok);
++    CHECK(!tr.is_deferred(backends[0]));
++    CHECK(!tr.is_deferred(backends[1]));
++    CHECK(moe_cpu_v8_select_graph_check_mode(true, tr.is_deferred(backends[0]), false) ==
++          MOE_V8_GRAPH_CHECK_IMMEDIATE_SYNC);
++    CHECK(moe_cpu_v8_select_graph_check_mode(true, tr.is_deferred(backends[0]), true) ==
++          MOE_V8_GRAPH_CHECK_IMMEDIATE_SYNC);
++
++    // Healthy 2-backend arm succeeds cleanly.
++    CHECK(moe_cpu_v8_arm_scope_all_or_rollback(
++        tr, backends, 2, [](size_t) { return false; }));
++    CHECK(tr.is_deferred(backends[0]));
++    CHECK(tr.is_deferred(backends[1]));
++    CHECK(tr.set_defer(backends[0], false));
++    CHECK(tr.set_defer(backends[1], false));
++    CHECK(!tr.is_deferred(backends[0]));
++    CHECK(!tr.is_deferred(backends[1]));
++}
++
+ }  // namespace
+ 
+ int main(int argc, char ** argv) {
+@@ -605,6 +988,30 @@ int main(int argc, char ** argv) {
+             f.active_rescue = true;
+         } else if (arg == "--falsify-v8-pure-l2-dirty-sync") {
+             f.pure_l2_dirty_sync = true;
++        } else if (arg == "--falsify-v8-publish-fault-fb") {
++            f.publish_fault_fb = true;
++        } else if (arg == "--falsify-v8-active-cold-fb-on-l3") {
++            f.active_cold_fb_on_l3 = true;
++        } else if (arg == "--falsify-v8-graph-capture-gate") {
++            f.graph_capture_gate = true;
++        } else if (arg == "--falsify-v8-graph-fault-recurrent-abort") {
++            f.graph_fault_recurrent_abort = true;
++        } else if (arg == "--falsify-v8-graph-fault-kv-replay") {
++            f.graph_fault_kv_replay = true;
++        } else if (arg == "--falsify-v8-deferred-check-mode") {
++            f.deferred_check_mode = true;
++        } else if (arg == "--falsify-v8-latched-pure-l3-dirty") {
++            f.latched_pure_l3_dirty = true;
++        } else if (arg == "--falsify-v8-cross-stream-scope") {
++            f.cross_stream_scope = true;
++        } else if (arg == "--falsify-v8-eval-callback-defer") {
++            f.eval_callback_defer = true;
++        } else if (arg == "--falsify-v8-graph-sidetable-cleanup") {
++            f.graph_sidetable_cleanup = true;
++        } else if (arg == "--falsify-v8-multistream-fork-capture") {
++            f.multistream_fork_capture = true;
++        } else if (arg == "--falsify-v8-scope-ctor-rollback") {
++            f.scope_ctor_rollback = true;
+         } else {
+             std::fprintf(stderr, "unknown argument: %s\n", arg.c_str());
+             return 2;
+@@ -620,6 +1027,12 @@ int main(int argc, char ** argv) {
+     test_partition_and_v8_config();
+     test_active_l3_fault_rescue(f);
+     test_dirty_l3_rescue_gate(f);
++    test_graph_mode_b_to_a_and_deferred_check(f);
++    test_latched_pure_l3_dirty_rescue(f);
++    test_cross_stream_fault_scope_isolation(f);
++    test_eval_callback_disables_deferred_mode(f);
++    test_graph_sidetable_cleanup(f);
++    test_multistream_fork_capture_and_ctor_rollback(f);
+ 
+     if (g_failures > 0) {
+         std::fprintf(stderr, "test-moe-cpu-pool-v8: FAILED (%d/%d checks failed)\n", g_failures, g_checks);
